@@ -292,8 +292,18 @@ constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
 constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
-constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, followed by a guest PID
+constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followed by a guest PID
+constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
+
+Sys read_proc_cputype(int32_t target, uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
+  if (newp) return Sys::fail(d::EPERM_);
+  if (target <= 0 || proc::task_of_pid(target) < 0) return Sys::fail(d::ESRCH_);
+  if (identity::ios() && proc::cred().euid != 0 && target != proc::self_pid())
+    return Sys::fail(d::ESRCH_);
+  static const Entry cpu_type = {"sysctl.proc_cputype", {0}, [] { return i32(0x0100000c); }};
+  return read_value(cpu_type, oldp, oldlenp);
+}
 Dyn g_dyn[64];
 int g_ndyn;
 
@@ -419,7 +429,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     const char* nm = reinterpret_cast<const char*>(a[4]);
     size_t nl = a[5];
     while (nl && nm[nl - 1] == 0) --nl;
-    if (nl == strlen("sysctl.proc_cputype") && !memcmp(nm, "sysctl.proc_cputype", nl)) {
+    if (nl == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, nl)) {
       if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
       uint64_t len = sizeof kProcCpuType, cap = 0;
       if (a[2] && !copy_in(&cap, a[3], 8)) return Sys::fail(d::EFAULT_);
@@ -476,15 +486,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     return Sys::ok();
   }
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
-  if (n == 2 && name[0] == kProcCpuType) {
-    if (a[4]) return Sys::fail(d::EPERM_);
-    int32_t target = name[1];
-    if (target <= 0 || proc::task_of_pid(target) < 0) return Sys::fail(d::ESRCH_);
-    if (identity::ios() && proc::cred().euid != 0 && target != proc::self_pid())
-      return Sys::fail(d::ESRCH_);
-    static const Entry cpu_type = {"sysctl.proc_cputype", {0}, [] { return i32(0x0100000c); }};
-    return read_value(cpu_type, a[2], a[3]);
-  }
+  if ((n == 1 || n == 2) && name[0] == kProcCpuType)
+    return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {
@@ -523,6 +526,8 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
     return net_mib(kIfCountOid, 5, a[2], a[3]);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
+  if (a[1] == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, a[1]))
+    return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);

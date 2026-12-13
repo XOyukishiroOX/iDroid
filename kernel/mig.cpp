@@ -4,11 +4,13 @@
 
 #include <cstdio>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #include <time.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <vector>
@@ -306,8 +308,8 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
     }
     case 17:  // TASK_DYLD_INFO: all_image_info_addr, size, format (none registered)
       return cap < 5 ? cap : 5;
-    case 25:  // TASK_WAIT_STATE_INFO (deprecated; zeroes)
-      return cap < 4 ? cap : 4;
+    case 25:  // TASK_WAIT_STATE_INFO (osfmk/mach/task_info.h: 2 u64 + 4 u32 = 8 words)
+      return cap < 8 ? 0 : 8;
     case 20: {  // MACH_TASK_BASIC_INFO
       uint64_t v[5] = {memsize(), 64ull << 20, 64ull << 20, 0, 0};
       memcpy(out, v, 40);
@@ -395,7 +397,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
-      uint32_t load[5] = {4};  // PROCESSOR_SET_LOAD_INFO: count, tasks, threads, load, factor
+      // osfmk/mach/processor_info.h: processor_set_load_info (count, task_count, thread_count, load_average, mach_factor).
+      uint32_t load[5] = {4};
       ipc::processor_set_counts(load[1], load[2]);
       n = r.simple(KERN_SUCCESS, load, sizeof load);
       return 0;
@@ -410,7 +413,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
-      uint32_t info[6] = {};  // ipc_info_space_basic_t
+      // osfmk/mach_debug/ipc_info.h: ipc_info_space_basic_t (6 natural_t words).
+      uint32_t info[6] = {};
       if (!ipc::port_space_basic_info(task, info[1], info[3])) {
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
@@ -882,7 +886,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       ReplySpec sp;
       if (recurse) {
         // Linux exposes a flat address space. Return a leaf at depth zero.
-        // vm_region_submap_info_64 v0 is packed to four-byte alignment.
+        // osfmk/mach/vm_region.h: vm_region_submap_info_64 v0 (16 words) / short (12 words),
+        // packed to four-byte alignment.
         uint32_t info[16] = {};
         info[0] = prot;
         info[1] = 7;
@@ -890,10 +895,29 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         memcpy(info + 3, &off, 8);
         // Short info omits the four per-page counts.
         uint32_t words = cnt < 16 ? 12 : 16;
-        if (words == 16) {
-          uint64_t pages = (hi - lo) / 16384;
-          if (pages > 65536) pages = 65536;
-          info[6] = static_cast<uint32_t>(pages);  // pages_resident
+        if (words == 16 && self_task) {
+          long host_page = sysconf(_SC_PAGESIZE);
+          if (host_page > 0 && vm::kPage >= static_cast<uint64_t>(host_page)) {
+            uint64_t per = vm::kPage / static_cast<uint64_t>(host_page);
+            uint64_t scan_lo = vm::round_down(lo);
+            uint64_t scan_hi = vm::round_up(hi);
+            uint64_t max_bytes = 64ull << 20;
+            if (scan_hi > scan_lo && scan_hi - scan_lo > max_bytes) scan_hi = scan_lo + max_bytes;
+            uint32_t resident = 0;
+            unsigned char vec[1024];
+            uint64_t chunk_bytes = ((sizeof vec / per) * per) * static_cast<uint64_t>(host_page);
+            for (uint64_t cur = scan_lo; cur < scan_hi; cur += chunk_bytes) {
+              size_t len = static_cast<size_t>(std::min(chunk_bytes, scan_hi - cur));
+              if (::mincore(reinterpret_cast<void*>(cur), len, vec) != 0) break;
+              size_t hpages = len / static_cast<size_t>(host_page);
+              for (size_t i = 0; i + per <= hpages; i += per) {
+                bool in = false;
+                for (uint64_t k = 0; k < per; ++k) in |= (vec[i + k] & 1) != 0;
+                if (in) ++resident;
+              }
+            }
+            info[6] = resident;  // pages_resident
+          }
         }
         info[words - 5] = (shared ? 4u : 2u) << 24;  // SM_SHARED / SM_PRIVATE
         sp.u64(lo);

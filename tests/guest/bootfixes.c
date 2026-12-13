@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -109,15 +110,55 @@ int main(void) {
     ok &= mach_vm_region_recurse(mach_task_self(), &addr, &sz, &depth, (vm_region_recurse_info_t)sub, &scnt) == KERN_SUCCESS &&
           sz > 0 && scnt == 12;
 
+    // Isolate a 64 KiB anonymous mapping with PROT_NONE guards so Linux cannot merge it with
+    // touched neighbor VMAs; untouched it reports 0 resident pages, and >= 2 after faulting 2 pages.
+    uint8_t* guard = mmap(NULL, 98304, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (guard != MAP_FAILED) {
+      mprotect(guard, 16384, PROT_NONE);
+      mprotect(guard + 81920, 16384, PROT_NONE);
+      uint8_t* probe = guard + 16384;
+      addr = (mach_vm_address_t)(uintptr_t)probe;
+      depth = 0;
+      scnt = 16;
+      memset(sub, 0, sizeof sub);
+      ok &= mach_vm_region_recurse(mach_task_self(), &addr, &sz, &depth, (vm_region_recurse_info_t)sub, &scnt) == KERN_SUCCESS &&
+            sub[6] == 0;
+      probe[0] = 1;
+      probe[16384] = 2;
+      addr = (mach_vm_address_t)(uintptr_t)probe;
+      depth = 0;
+      scnt = 16;
+      memset(sub, 0, sizeof sub);
+      ok &= mach_vm_region_recurse(mach_task_self(), &addr, &sz, &depth, (vm_region_recurse_info_t)sub, &scnt) == KERN_SUCCESS &&
+            sub[6] >= 2;
+      munmap(guard, 98304);
+    } else {
+      ok = 0;
+    }
+
+    uint32_t ws[8] = {};
+    mach_msg_type_number_t wcnt = 8;
+    ok &= task_info(mach_task_self(), 25 /*TASK_WAIT_STATE_INFO*/, (task_info_t)ws, &wcnt) == KERN_SUCCESS && wcnt == 8;
+    wcnt = 4;
+    ok &= task_info(mach_task_self(), 25 /*TASK_WAIT_STATE_INFO*/, (task_info_t)ws, &wcnt) == KERN_INVALID_ARGUMENT;
+
     int oid[3] = {};
     size_t oid_len = sizeof(oid) / sizeof(oid[0]);
     ok &= sysctlnametomib("sysctl.proc_cputype", oid, &oid_len) == 0 && oid_len == 1;
     if (ok) {
-      oid[1] = getpid();
       int32_t ct = 0;
       size_t ct_len = sizeof ct;
-      ok &= sysctl(oid, 2, &ct, &ct_len, NULL, 0) == 0 && ct == 0x0100000c;
+      ok &= sysctl(oid, 1, &ct, &ct_len, NULL, 0) == 0 && ct == 0x0100000c;
+      ct = 0;
+      ct_len = sizeof ct;
+      ok &= sysctlbyname("sysctl.proc_cputype", &ct, &ct_len, NULL, 0) == 0 && ct == 0x0100000c;
       int32_t wr = 0;
+      errno = 0;
+      ok &= sysctlbyname("sysctl.proc_cputype", NULL, NULL, &wr, sizeof wr) == -1 && errno == EPERM;
+      oid[1] = getpid();
+      ct = 0;
+      ct_len = sizeof ct;
+      ok &= sysctl(oid, 2, &ct, &ct_len, NULL, 0) == 0 && ct == 0x0100000c;
       errno = 0;
       ok &= sysctl(oid, 2, NULL, NULL, &wr, sizeof wr) == -1 && errno == EPERM;
       oid[1] = 999999;
