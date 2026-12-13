@@ -1488,6 +1488,7 @@ struct HidService {
   uint32_t* queue = nullptr;     // mapped in the guest (this process is its only client)
   uint32_t notify_port = 0;      // the client's receive right, by name
   uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
+  uint32_t pointer_buttons = 0;
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
@@ -1637,6 +1638,16 @@ struct HidPointerEventData {  // IOHIDPointerEventData, 48 bytes
   uint32_t button_mask, pad;
 };
 static_assert(sizeof(HidPointerEventData) == 48);
+
+// IOHIDEventCreateButtonEvent serialized by IOHIDEventCreateData on macOS 26B131.
+struct HidButtonEventData {
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint32_t mask, pressure;
+  uint8_t number, clicks, pad[2];
+  uint32_t state;
+};
+static_assert(sizeof(HidButtonEventData) == 32);
 
 constexpr uint32_t kHidOptAbsolute = 1;
 
@@ -1950,6 +1961,8 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
   struct {
     HidEventHeader h;
     HidPointerEventData e;
+    HidEventHeader child;
+    HidButtonEventData button;
   } __attribute__((packed)) q{};
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
@@ -1962,6 +1975,26 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
   q.e.y = dy;
   q.e.z = 0.0;
   q.e.button_mask = button_mask;
+  uint32_t changed = d.pointer_buttons ^ button_mask;
+  d.pointer_buttons = button_mask;
+  if (!changed) {
+    hid_enqueue(d, &q, sizeof q.h + sizeof q.e);
+    return;
+  }
+  // IOHIDEvent::relativePointerEvent reports the transition as a child.
+  // The trackpad presses or releases one button at a time.
+  q.h.event_count = 2;
+  q.child = q.h;
+  q.child.options = kHidOptAbsolute;
+  q.button.size = sizeof q.button;
+  q.button.type = 2;
+  q.button.options = kHidOptAbsolute;
+  q.button.depth = 1;
+  q.button.mask = button_mask;
+  q.button.number = changed == 1 ? 1 : 2;
+  q.button.clicks = 1;
+  q.button.state = button_mask != 0;
+  q.button.pressure = q.button.state << 16;
   hid_enqueue(d, &q, sizeof q);
 }
 
