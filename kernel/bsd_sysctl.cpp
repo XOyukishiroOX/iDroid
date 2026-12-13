@@ -315,6 +315,35 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
   return Sys::ok();
 }
 
+// KERN_PROCARGS2: int argc, executable path, NUL, argv[0], NUL, trailing NUL.
+// Matches XNU's sysctl_procargsx: read-only, live process only, and caller must
+// be root or match the target's effective UID.
+Sys kern_procargs2(int32_t pid, uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
+  if (newp) return Sys::fail(d::EPERM_);
+  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
+  uint64_t cap = 0;
+  if (oldp) {
+    if (!copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
+    constexpr uint64_t kArgMax = 1048576;
+    if (cap <= sizeof(int32_t) || cap - sizeof(int32_t) > kArgMax) return Sys::fail(d::EINVAL_);
+  }
+  proc::Info info;
+  if (pid <= 0 || !proc::info_of_pid(pid, &info) || info.exited) return Sys::fail(d::EINVAL_);
+  const proc::Cred& caller = proc::cred();
+  if (caller.euid != 0 && info.cred.euid != caller.euid) return Sys::fail(d::EINVAL_);
+  char data[4 + 512 * 2 + 1] = {};
+  if (!proc::path_of(pid, data + 4, 512)) return Sys::fail(d::EINVAL_);
+  int32_t argc = 1;
+  memcpy(data, &argc, sizeof argc);
+  size_t len = strlen(data + 4) + 1;
+  memcpy(data + 4 + len, data + 4, len);
+  uint64_t size = 4 + 2 * len + 1;
+  if (!oldp) return copy_out(oldlenp, &size, sizeof size) ? Sys::ok() : Sys::fail(d::EFAULT_);
+  uint64_t out_len = cap < size ? cap : size;
+  if (!copy_out(oldp, data, out_len)) return Sys::fail(d::EFAULT_);
+  return copy_out(oldlenp, &out_len, sizeof out_len) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
+
 }  // namespace
 
 // sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
@@ -388,6 +417,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   }
   const Entry* e = by_oid(name, n);
   if (!e) {
+    if (n == 3 && name[0] == 1 && name[1] == 49)  // KERN_PROCARGS2
+      return kern_procargs2(name[2], a[2], a[3], a[4]);
     if (n >= 2 && name[0] == 4 && (name[1] == 17 || name[1] == 18))
       return net_mib(name, n, a[2], a[3]);
     if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID

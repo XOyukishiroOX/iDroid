@@ -48,7 +48,6 @@ const char* g_panel_env = nullptr;
 namespace {
 
 namespace d = idroid::darwin;
-constexpr int kMaxProcs = 512;
 
 pid_t fork_guest() {
   battery::before_fork();
@@ -296,6 +295,7 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 }
 
 int task_of_pid(int32_t pid) {
+  shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return p && !p->exited ? p->task : -1;
 }
@@ -1124,6 +1124,14 @@ int host_pids(int32_t* out, int cap) {
   int n = 0;
   for (auto& p : g->procs)
     if (p.used && !p.exited && p.host_pid > 0 && n < cap) out[n++] = p.host_pid;
+  return n;
+}
+
+int guest_pids(int32_t (&out)[kMaxProcs]) {
+  shm::Hold h(g->lock);
+  int n = 0;
+  for (auto& p : g->procs)
+    if (p.used && !p.exited && p.host_pid > 0) out[n++] = p.pid;
   return n;
 }
 

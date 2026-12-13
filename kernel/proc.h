@@ -65,6 +65,9 @@ int32_t memorystatus_level();
 bool poll_children();
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
+inline constexpr int kMaxProcs = 512;
+// Snapshot the live guest PIDs for proc_listpids(PROC_ALL_PIDS).
+int guest_pids(int32_t (&out)[kMaxProcs]);
 
 // This process's credentials (XNU keeps them per process, across fork and exec).
 struct Cred {

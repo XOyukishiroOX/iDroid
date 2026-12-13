@@ -620,7 +620,7 @@ void drop_io_callbacks(uint32_t wake, uint64_t key) {
 // its own to them): the port goes with its last send right.
 bool handle_object(mig::Kobj k) {
   return k == mig::Kobj::kIoObject || k == mig::Kobj::kIoIterator || k == mig::Kobj::kIoConnect ||
-         k == mig::Kobj::kIoInterest || k == mig::Kobj::kFileport ||
+         k == mig::Kobj::kIoInterest || k == mig::Kobj::kFileport || k == mig::Kobj::kTaskInfo ||
          k == mig::Kobj::kIoMain || k == mig::Kobj::kMemEntry || k == mig::Kobj::kIoSurface ||
          k == mig::Kobj::kVoucher || k == mig::Kobj::kEventlink || k == mig::Kobj::kTaskIdentityToken;
 }

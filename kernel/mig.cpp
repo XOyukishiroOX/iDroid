@@ -327,6 +327,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
                uint32_t* out_size, uint64_t* reply_notifier) {
   Reply r(rq, out, cap);
   uint32_t& n = *out_size;
+  if (kind == Kobj::kTaskInfo && rq.id != gen::MIG_task_info_from_user) {
+    n = r.simple(MIG_BAD_ID);
+    return 0;
+  }
   int32_t buf[128];
   switch (rq.id) {
     case gen::MIG_host_processor_info: {
@@ -410,7 +414,16 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       int32_t flavor = arg<int32_t>(rq, 0);
       uint32_t cnt = arg<uint32_t>(rq, 4);
       if (cnt > 128) cnt = 128;
-      uint32_t got = task_info(static_cast<int>(rq.kobj_data), flavor, buf, cnt);
+      int task = static_cast<int>(rq.kobj_data);
+      if (kind == Kobj::kTaskInfo) {
+        int32_t want_pid = static_cast<int32_t>(rq.kobj_data >> 32);
+        int want_task = static_cast<int>(static_cast<uint32_t>(rq.kobj_data));
+        task = (want_pid > 0 && proc::task_of_pid(want_pid) == want_task &&
+                ipc::pid_of_task(want_task) == want_pid)
+                   ? want_task
+                   : -1;
+      }
+      uint32_t got = task < 0 ? 0 : task_info(task, flavor, buf, cnt);
       if (!got) {  // the task is gone
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;

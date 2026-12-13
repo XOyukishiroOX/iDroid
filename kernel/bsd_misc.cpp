@@ -593,7 +593,31 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (a[0]) memset(gp<uint8_t>(a[0]), 0, 4);
       *out = Sys::ok();
       return true;
-    case B_task_read_for_pid:
+    case B_task_read_for_pid: {
+      // sysmond needs task_info, not a task control port.
+      auto fail = [&](int err) {
+        uint32_t zero = 0;
+        copy_out(a[2], &zero, sizeof zero);
+        *out = Sys::fail(err);
+        return true;
+      };
+      int32_t pid = static_cast<int32_t>(a[1]);
+      if (pid == 0) return fail(d::EPERM_);
+      if (static_cast<uint32_t>(a[0]) != ipc::kTaskName) return fail(d::EINVAL_);
+      int task = pid > 0 ? proc::task_of_pid(pid) : -1;
+      if (task < 0) return fail(d::ESRCH_);
+      if (proc::cred().euid != 0 && pid != proc::self_pid()) return fail(d::EPERM_);
+      uint64_t handle = (static_cast<uint64_t>(static_cast<uint32_t>(pid)) << 32) |
+                        static_cast<uint32_t>(task);
+      uint32_t name = ipc::kobject_port(mig::Kobj::kTaskInfo, handle);
+      if (!copy_out(a[2], &name, sizeof name)) {
+        ipc::port_deallocate(name);
+        *out = Sys::fail(d::EFAULT_);
+      } else {
+        *out = Sys::ok();
+      }
+      return true;
+    }
     case B_task_inspect_for_pid:
       *out = Sys::fail(d::EPERM_);
       return true;
