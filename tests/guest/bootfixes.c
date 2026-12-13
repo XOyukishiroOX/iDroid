@@ -42,6 +42,8 @@ extern kern_return_t mach_vm_copy(vm_map_t, mach_vm_address_t, mach_vm_size_t, m
 extern kern_return_t mach_vm_map(vm_map_t, mach_vm_address_t*, mach_vm_size_t, mach_vm_offset_t, int,
                                  mem_entry_name_port_t, memory_object_offset_t, boolean_t,
                                  vm_prot_t, vm_prot_t, vm_inherit_t);
+extern kern_return_t mach_vm_region_recurse(vm_map_t, mach_vm_address_t*, mach_vm_size_t*, natural_t*,
+                                            vm_region_recurse_info_t, mach_msg_type_number_t*);
 
 static void* pidpath_worker(void* arg) {
   int* fail = (int*)arg;
@@ -71,6 +73,64 @@ int main(void) {
       ok &= vm_deallocate(mach_task_self(), (vm_address_t)info, words * sizeof(*info)) == KERN_SUCCESS;
     mach_port_deallocate(mach_task_self(), host);
     printf("host_processor_info: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+  {
+    // Activity Monitor queries processor set load, Mach port counts, VM recurse, and proc_cputype.
+    mach_port_t host = mach_host_self();
+    processor_set_name_array_t sets = NULL;
+    mach_msg_type_number_t nsets = 0;
+    kern_return_t kr = host_processor_sets(host, &sets, &nsets);
+    int ok = kr == KERN_SUCCESS && sets && nsets >= 1;
+    if (ok) {
+      processor_set_load_info_data_t load = {};
+      mach_msg_type_number_t cnt = PROCESSOR_SET_LOAD_INFO_COUNT;
+      ok &= processor_set_statistics(sets[0], PROCESSOR_SET_LOAD_INFO, (processor_set_info_t)&load, &cnt) == KERN_SUCCESS &&
+            cnt == PROCESSOR_SET_LOAD_INFO_COUNT && load.task_count >= 1 && load.thread_count >= 1;
+      for (mach_msg_type_number_t i = 0; i < nsets; ++i)
+        mach_port_deallocate(mach_task_self(), sets[i]);
+      vm_deallocate(mach_task_self(), (vm_address_t)sets, nsets * sizeof(*sets));
+    }
+    mach_port_deallocate(mach_task_self(), host);
+
+    ipc_info_space_basic_t space = {};
+    ok &= mach_port_space_basic_info(mach_task_self(), &space) == KERN_SUCCESS &&
+          space.iisb_table_size > 0 && space.iisb_table_inuse > 0;
+
+    mach_vm_address_t addr = (mach_vm_address_t)(uintptr_t)&ok;
+    mach_vm_size_t sz = 0;
+    natural_t depth = 0;
+    uint32_t sub[16] = {};
+    mach_msg_type_number_t scnt = 16;
+    ok &= mach_vm_region_recurse(mach_task_self(), &addr, &sz, &depth, (vm_region_recurse_info_t)sub, &scnt) == KERN_SUCCESS &&
+          sz > 0 && scnt == 16;
+    addr = (mach_vm_address_t)(uintptr_t)&ok;
+    scnt = 12;
+    ok &= mach_vm_region_recurse(mach_task_self(), &addr, &sz, &depth, (vm_region_recurse_info_t)sub, &scnt) == KERN_SUCCESS &&
+          sz > 0 && scnt == 12;
+
+    int oid[3] = {};
+    size_t oid_len = sizeof(oid) / sizeof(oid[0]);
+    ok &= sysctlnametomib("sysctl.proc_cputype", oid, &oid_len) == 0 && oid_len == 1;
+    if (ok) {
+      oid[1] = getpid();
+      int32_t ct = 0;
+      size_t ct_len = sizeof ct;
+      ok &= sysctl(oid, 2, &ct, &ct_len, NULL, 0) == 0 && ct == 0x0100000c;
+      int32_t wr = 0;
+      errno = 0;
+      ok &= sysctl(oid, 2, NULL, NULL, &wr, sizeof wr) == -1 && errno == EPERM;
+      oid[1] = 999999;
+      ct_len = sizeof ct;
+      errno = 0;
+      ok &= sysctl(oid, 2, &ct, &ct_len, NULL, 0) == -1 && errno == ESRCH;
+    }
+
+    int32_t plvl = 0;
+    size_t plen = sizeof plvl;
+    ok &= sysctlbyname("kern.memorystatus_vm_pressure_level", &plvl, &plen, NULL, 0) == 0 &&
+          (plvl == 1 || plvl == 2 || plvl == 4);
+    printf("monitor_stats: %s\n", ok ? "ok" : "FAIL");
     bad += !ok;
   }
 

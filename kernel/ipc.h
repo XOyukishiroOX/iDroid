@@ -18,6 +18,8 @@ inline constexpr uint32_t kHostPrivName = 0x303;
 inline constexpr uint32_t kClockName = 0x403;
 
 inline constexpr int kMaxTasks = 512;
+void processor_set_counts(uint32_t& tasks, uint32_t& threads);
+bool port_space_basic_info(int t, uint32_t& table_size, uint32_t& inuse);
 
 // Creates the shared IPC tables (in the shared arena) and the first task.
 void init(int32_t pid);

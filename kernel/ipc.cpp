@@ -619,7 +619,7 @@ void drop_io_callbacks(uint32_t wake, uint64_t key) {
 // Kernel objects that exist only as the handle a task holds (the kernel keeps no id of
 // its own to them): the port goes with its last send right.
 bool handle_object(mig::Kobj k) {
-  return k == mig::Kobj::kIoObject || k == mig::Kobj::kIoIterator || k == mig::Kobj::kIoConnect ||
+  return k == mig::Kobj::kProcessorSet || k == mig::Kobj::kIoObject || k == mig::Kobj::kIoIterator || k == mig::Kobj::kIoConnect ||
          k == mig::Kobj::kIoInterest || k == mig::Kobj::kFileport || k == mig::Kobj::kTaskInfo ||
          k == mig::Kobj::kIoMain || k == mig::Kobj::kMemEntry || k == mig::Kobj::kIoSurface ||
          k == mig::Kobj::kVoucher || k == mig::Kobj::kEventlink || k == mig::Kobj::kTaskIdentityToken;
@@ -1775,6 +1775,30 @@ void task_destroy(int t, int32_t pid) {
   kill_port(tk.task_port);
   tk.used = false;
   memobj::task_gone(t);
+}
+
+void processor_set_counts(uint32_t& tasks, uint32_t& threads) {
+  IpcHold h;
+  tasks = threads = 0;
+  for (const auto& task : g->tasks) {
+    if (!task.used) continue;
+    ++tasks;
+    for (uint32_t id = task.owned_head; id; id = g->ports[id].owner_next)
+      if (g->ports[id].alive && g->ports[id].kobj == mig::Kobj::kThread) ++threads;
+  }
+}
+
+bool port_space_basic_info(int t, uint32_t& table_size, uint32_t& inuse) {
+  IpcHold h;
+  if (t < 0 || t >= kMaxTasks || !g->tasks[t].used) return false;
+  const Task& tk = g->tasks[t];
+  const Entry* names = g_names_all + static_cast<size_t>(t) * kMaxNames;
+  uint32_t count = 0;
+  for (uint32_t i = 1; i < tk.name_hi && i < kMaxNames; ++i)
+    if (names[i].used) ++count;
+  table_size = tk.name_hi > 64 ? tk.name_hi : 64;
+  inuse = count;
+  return true;
 }
 
 int32_t pid_of_task(int t) {
