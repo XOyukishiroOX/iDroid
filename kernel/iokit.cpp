@@ -1499,7 +1499,7 @@ struct {
   bool moved, two_finger, dragging;
   int source;
   float start_x, start_y, last_x[2], last_y[2];
-  uint64_t last_tap_ns;
+  uint64_t down_ns, last_tap_ns;
 } g_trackpad{};
 
 // The service of a node (made on first use), or of a usage page. Lock held.
@@ -2019,11 +2019,11 @@ void input_from_host(const hostlink::Input& in) {
       touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
     } else if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
       // Desktop pointer mode (no touchscreen digitizer): relative trackpad with tap-to-click,
-      // tap-and-drag, two-finger right-click, and two-finger scroll.
+      // tap-and-drag, hold-and-drag, two-finger right-click, and two-finger scroll.
       if (in.kind == hostlink::Input::kDisconnected) {
-        if ((g_trackpad.down[0] || g_trackpad.down[1]) && g_trackpad.source == in.source) {
+        if (g_trackpad.source == in.source) {
           if (g_trackpad.dragging) pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
-          g_trackpad.down[0] = g_trackpad.down[1] = g_trackpad.dragging = false;
+          g_trackpad = {};
         }
         return;
       }
@@ -2037,11 +2037,12 @@ void input_from_host(const hostlink::Input& in) {
         else if (g_touch_rotate == 270) { *out_dx = raw_dy; *out_dy = -raw_dx; }
         else { *out_dx = raw_dx; *out_dy = raw_dy; }
       };
+      const uint64_t when = in.time_ns ? in.time_ns : now_ns();
       if (in.b == 0) {  // finger down
         if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
-          uint64_t now_ns = in.time_ns ? in.time_ns : mach_time_of(p->input_time, 0);
-          bool drag = (fi == 0 && g_trackpad.last_tap_ns && now_ns > g_trackpad.last_tap_ns &&
-                       now_ns - g_trackpad.last_tap_ns < 300'000'000ULL);
+          bool drag = (fi == 0 && g_trackpad.source == in.source && g_trackpad.last_tap_ns &&
+                       when > g_trackpad.last_tap_ns && when - g_trackpad.last_tap_ns < 300'000'000ULL);
+          g_trackpad.down_ns = when;
           g_trackpad.source = in.source;
           g_trackpad.moved = false;
           g_trackpad.two_finger = false;
@@ -2073,7 +2074,16 @@ void input_from_host(const hostlink::Input& in) {
         if (fi == 0) {
           const double tx = static_cast<double>(cx - g_trackpad.start_x) * kPanelWidth;
           const double ty = static_cast<double>(cy - g_trackpad.start_y) * kPanelHeight;
-          if (tx * tx + ty * ty > 64.0) g_trackpad.moved = true;
+          if (!g_trackpad.moved && tx * tx + ty * ty > 64.0) {
+            // A title bar can consume tap-and-drag as a double click. Start a
+            // single press only when a stationary hold turns into motion.
+            if (!g_trackpad.two_finger && !g_trackpad.dragging && when >= g_trackpad.down_ns &&
+                when - g_trackpad.down_ns >= 350'000'000ULL) {
+              pointer_from_host(*p, 0.0, 0.0, 1, in.time_ns);
+              g_trackpad.dragging = true;
+            }
+            g_trackpad.moved = true;
+          }
         }
         if (g_trackpad.two_finger) {
           if (fi == 0 && std::abs(dy) > 0.5) {
@@ -2095,7 +2105,7 @@ void input_from_host(const hostlink::Input& in) {
             const uint32_t btn = g_trackpad.two_finger ? 2 : 1;
             pointer_from_host(*p, 0.0, 0.0, btn, in.time_ns);
             pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
-            g_trackpad.last_tap_ns = g_trackpad.two_finger ? 0 : (in.time_ns ? in.time_ns : mach_time_of(p->input_time, 0));
+            g_trackpad.last_tap_ns = g_trackpad.two_finger ? 0 : when;
           } else {
             g_trackpad.last_tap_ns = 0;
           }
