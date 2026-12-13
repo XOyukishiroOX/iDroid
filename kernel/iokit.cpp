@@ -31,6 +31,7 @@
 #include "ipc.h"
 #include "log.h"
 #include "path.h"
+#include "proc.h"
 #include "shm.h"
 #include "signals.h"
 #include "shm.h"
@@ -512,6 +513,13 @@ void add_virtual_services() {
   hid.chain = {"IOHIDResource", "IOService", "IORegistryEntry", "OSObject"};
   publish(std::move(hid));
 
+  if (identity::mac()) {
+    Node disk;
+    disk.name = disk.cls = "IOBlockStorageDriver";
+    disk.chain = {"IOBlockStorageDriver", "IOService", "IORegistryEntry", "OSObject"};
+    publish(std::move(disk));
+  }
+
   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
   if (!gpu::present()) return;
   auto str = [](const char* s) {
@@ -897,6 +905,24 @@ void read_battery(Value& props) {
 
 const Value& node_properties(int node, Value& snapshot) {
   const Value& props = g_nodes[node].props;
+  if (g_nodes[node].cls == "IOBlockStorageDriver") {
+    auto& io = proc::transfers();
+    Value stats;
+    stats.t = Value::kDict;
+    auto counter = [&](const char* key, uint64_t value) {
+      Value v;
+      v.t = Value::kNumber;
+      v.num = value;
+      stats.dict.emplace_back(key, std::move(v));
+    };
+    counter("Operations (Read)", io.reads.load());
+    counter("Operations (Write)", io.writes.load());
+    counter("Bytes (Read)", io.read_bytes.load());
+    counter("Bytes (Write)", io.written_bytes.load());
+    snapshot = props;
+    snapshot.dict.emplace_back("Statistics", std::move(stats));
+    return snapshot;
+  }
   if (node != g_battery) return props;
   snapshot = props;
   read_battery(snapshot);
@@ -2565,8 +2591,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2811: case 2878: case 2888: {  // get_properties (XML), _bin, _bin_buf(buf, bufsize)
       if (!need_node()) return true;
-      Value all = g_nodes[node].props;
-      if (node == g_battery) read_battery(all);
+      Value snapshot;
+      Value all = node_properties(node, snapshot);
       if (all.t != Value::kDict) all.t = Value::kDict;
       std::vector<uint8_t> bytes;
       if (rq.id == 2811) {

@@ -24,12 +24,14 @@
 #include <cstring>
 #include <ctime>
 #include <utility>
+#include <vector>
 
 #include "bsd_lock.h"
 #include "bsd_fd.h"
 #include "commpage.h"
 #include "fileport.h"
 #include "hostlink.h"
+#include "identity.h"
 #include "iokit.h"
 #include "torch.h"
 #include "darwin.h"
@@ -60,6 +62,8 @@ bool net_lo_reconnect(int fd);
 void net_lo_closed(int port);
 bool net_route_fd(int fd);
 Sys net_route_write(int fd, uint64_t buf, size_t len);
+bool net_ctl_fd(int fd);
+Sys net_ctl_write(int fd, const void* buf, size_t len);
 bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
@@ -1188,6 +1192,30 @@ Sys eventlink_wait_trap(const uint64_t* a, bool signal) {
 
 }  // namespace
 
+// The guest has one virtual disk and one external interface. Count successful
+// guest transfers, excluding pipes, Mach traffic and host-side bookkeeping.
+static Sys transfer(int fd, bool write, Sys result) {
+  if (result.err || !result.v0 || !identity::mac()) return result;
+  struct stat st{};
+  if (fstat(fd, &st)) return result;
+  if (S_ISREG(st.st_mode)) {
+    auto& t = proc::transfers();
+    (write ? t.writes : t.reads).fetch_add(1, std::memory_order_relaxed);
+    (write ? t.written_bytes : t.read_bytes).fetch_add(result.v0, std::memory_order_relaxed);
+  } else if (S_ISSOCK(st.st_mode)) {
+    int domain = 0, type = 0;
+    socklen_t len = sizeof domain;
+    if (!getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) && (domain == AF_INET || domain == AF_INET6)) {
+      len = sizeof type;
+      bool is_tcp = getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_STREAM;
+      uint64_t pkts = is_tcp ? (result.v0 + 1459) / 1460 : 1;
+      if (!pkts) pkts = 1;
+      proc::record_net(is_tcp, write, result.v0, pkts);
+    }
+  }
+  return result;
+}
+
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
@@ -1195,11 +1223,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       ssize_t r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
         r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
-      return host(r);
+      return transfer(a[0], false, host(r));
     }
     case B_write: case B_write_nocancel: {
       if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
       if (net_route_fd(static_cast<int>(a[0]))) return net_route_write(static_cast<int>(a[0]), a[1], a[2]);
+      if (net_ctl_fd(static_cast<int>(a[0]))) {
+        if (a[2] > 65536) return Sys::fail(d::EINVAL_);
+        if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
+        return net_ctl_write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
+      }
       if (log_on(Log::kTrap) && a[2] < 1024) {
         char t[200];
         size_t m = a[2] < sizeof t - 1 ? a[2] : sizeof t - 1;
@@ -1215,25 +1248,29 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         logf("[pid %d fd %d] %.*s", proc::self_pid(), static_cast<int>(a[0]),
              static_cast<int>(a[2] > 900 ? 900 : a[2]), gp<char>(a[1]));
       }
-      return host(r);
+      return transfer(a[0], true, host(r));
     }
     case B_pread: case B_pread_nocancel: {
       ssize_t r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
         r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
-      return host(r);
+      return transfer(a[0], false, host(r));
     }
-    case B_pwrite: case B_pwrite_nocancel: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3])));
+    case B_pwrite: case B_pwrite_nocancel:
+      return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]))));
+    case B_preadv: case B_preadv_nocancel:
+      return transfer(a[0], false, host(preadv(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), static_cast<off_t>(a[3]))));
     case B_pwritev: case B_pwritev_nocancel:
-      return host(pwritev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), static_cast<off_t>(a[3])));
+      return transfer(a[0], true, host(pwritev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), static_cast<off_t>(a[3]))));
     // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
     case B_guarded_write_np:
       if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
-      return host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
-    case B_guarded_pwrite_np: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4])));
+      return transfer(a[0], true, host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3])));
+    case B_guarded_pwrite_np:
+      return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4]))));
     case B_guarded_writev_np:
       if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
-      return host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3])));
+      return transfer(a[0], true, host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3]))));
     case B_readv: case B_readv_nocancel: {
       auto* iov = gp<iovec>(a[1]);
       int cnt = static_cast<int>(a[2]);
@@ -1244,10 +1281,25 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iov[i].iov_base), iov[i].iov_len);
         if (hit) r = readv(static_cast<int>(a[0]), iov, cnt);
       }
-      return host(r);
+      return transfer(a[0], false, host(r));
     }
     case B_writev: case B_writev_nocancel: {
       if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
+      if (net_ctl_fd(static_cast<int>(a[0]))) {
+        int cnt = static_cast<int>(a[2]);
+        if (cnt < 0 || cnt > 64 || (cnt > 0 && !vm::range_in_guest(a[1], static_cast<size_t>(cnt) * sizeof(iovec))))
+          return Sys::fail(d::EINVAL_);
+        const iovec* v = gp<iovec>(a[1]);
+        std::vector<uint8_t> flat;
+        for (int k = 0; k < cnt; ++k) {
+          if (v[k].iov_len > 65536 - flat.size()) return Sys::fail(d::EINVAL_);
+          uint64_t base = reinterpret_cast<uint64_t>(v[k].iov_base);
+          if (v[k].iov_len && !vm::range_in_guest(base, v[k].iov_len)) return Sys::fail(d::EFAULT_);
+          const auto* p = static_cast<const uint8_t*>(v[k].iov_base);
+          flat.insert(flat.end(), p, p + v[k].iov_len);
+        }
+        return net_ctl_write(static_cast<int>(a[0]), flat.data(), flat.size());
+      }
       if (log_on(Log::kTrap) && (a[0] == 1 || a[0] == 2)) {
         const iovec* v = gp<iovec>(a[1]);
         for (int k = 0; k < static_cast<int>(a[2]) && k < 8; ++k) {
@@ -1262,7 +1314,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       long r = writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]));
       if (r < 0 && net_lo_reconnect(static_cast<int>(a[0])))
         r = writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]));
-      return host(r);
+      return transfer(a[0], true, host(r));
     }
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
@@ -1508,9 +1560,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       switch (req) {
         case 0x800c6502u:  // SIOCSKEVFILT: the kernel event socket's filter
           return Sys::ok();
-        case 0xc0644e03u:  // CTLIOCGINFO (struct ctl_info: id, name[96]): any name has id 1
-          if (a[2]) { uint32_t id = 1; memcpy(gp<void>(a[2]), &id, 4); }
+        case 0xc0644e03u: {  // CTLIOCGINFO (struct ctl_info: id, name[96])
+          if (!a[2] || !vm::range_in_guest(a[2], 100)) return Sys::fail(d::EFAULT_);
+          const char* name = gp<char>(a[2]) + 4;
+          uint32_t id = !strncmp(name, "com.apple.network.statistics", 96) ? 2u : 1u;
+          memcpy(gp<void>(a[2]), &id, 4);
           return Sys::ok();
+        }
         case 0x80187301u: {  // FSEVENTS_CLONE: struct fsevent_clone_args { list, n, depth, int32_t *fd }
           if (!a[2]) return Sys::fail(d::EFAULT_);
           uint64_t out_fd_ptr = 0;
@@ -2109,7 +2165,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_proc_info_extended_id: return proc_info_extended_id(c, a);
     default: {
       Sys r;
-      if (net_call(n, a, &r)) return r;
+      if (net_call(n, a, &r)) {
+        switch (n) {
+          case B_sendto: case B_sendto_nocancel: case B_sendmsg: case B_sendmsg_nocancel:
+            return transfer(a[0], true, r);
+          case B_recvfrom: case B_recvfrom_nocancel:
+            return (a[3] & 2) ? r : transfer(a[0], false, r);  // MSG_PEEK
+          case B_recvmsg: case B_recvmsg_nocancel:
+            return (a[2] & 2) ? r : transfer(a[0], false, r);
+          default: return r;
+        }
+      }
       if (fs_call(c, n, a, &r)) return r;
       if (misc_call(c, n, a, &r)) return r;
       ILOG(kMissing, "bsd %s (%d)", bsd_name(n), n);

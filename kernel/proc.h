@@ -69,6 +69,24 @@ inline constexpr int kMaxProcs = 512;
 // Snapshot the live guest PIDs for proc_listpids(PROC_ALL_PIDS).
 int guest_pids(int32_t (&out)[kMaxProcs]);
 
+struct Transfers {
+  std::atomic<uint64_t> reads, writes, read_bytes, written_bytes, received, sent, packets_in, packets_out;
+};
+Transfers& transfers();
+
+// Record a guest TCP/UDP socket transfer for both aggregate interface counters and per-process stats.
+void record_net(bool tcp, bool send, uint64_t bytes, uint64_t packets);
+
+struct NetSnapshot {
+  int32_t pid;
+  uint32_t uid;
+  char comm[17];
+  uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
+  uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
+};
+int snapshot_net(NetSnapshot* out, int max_out);
+uint64_t start_abstime_of(int32_t pid);
+
 // This process's credentials (XNU keeps them per process, across fork and exec).
 struct Cred {
   uint32_t ruid, euid, svuid, rgid, egid, svgid;
