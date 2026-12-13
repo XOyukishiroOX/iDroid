@@ -99,6 +99,7 @@ struct CtlSocket {
   uint32_t ctl_id = 0;
   std::vector<NstatWatch> watches;
   std::vector<uint64_t> announced;
+  std::vector<uint64_t> removed;
 };
 
 std::mutex g_ctl_lock;
@@ -122,11 +123,11 @@ void ctl_register(int fd, int peer) {
   for (auto& s : g_ctl_sockets) {
     if (s.fd == fd) {
       if (s.peer >= 0 && s.peer != peer) close(s.peer);
-      s = CtlSocket{fd, peer, 0, {}, {}};
+      s = CtlSocket{fd, peer, 0, {}, {}, {}};
       return;
     }
   }
-  g_ctl_sockets.push_back(CtlSocket{fd, peer, 0, {}, {}});
+  g_ctl_sockets.push_back(CtlSocket{fd, peer, 0, {}, {}, {}});
 }
 
 void ctl_connect(int fd, uint32_t ctl_id) {
@@ -160,6 +161,9 @@ void ctl_close(int fd) {
   g_has_nstat.store(any, std::memory_order_release);
 }
 
+// Darwin ntstat wire protocol layouts and message identifiers, from XNU bsd/net/ntstat.h.
+// TcpDesc::tail_pad[32] is locally inferred padding to cover fields added to
+// nstat_tcp_descriptor in macOS 27 (xnu-13432) so NetworkStatistics.framework accepts the record.
 namespace ntstat {
 
 struct Hdr {
@@ -336,12 +340,12 @@ void fill_tcp_desc(TcpDesc& d, const proc::NetSnapshot& s) {
   d.start_timestamp = proc::start_abstime_of(s.pid);
   d.timestamp = now;
   d.ifindex = kInterfaceIndex;
-  d.state = 4;  // TCPS_ESTABLISHED
+  d.state = 0;  // unspecified aggregate state
   d.pid = static_cast<uint32_t>(s.pid);
   d.epid = d.pid;
-  fill_sockaddr_in(d.local, htonl(0x0a00020fu), htons(49152 + (s.pid & 0x3fff)));
-  fill_sockaddr_in(d.remote, htonl(0x01010101u), htons(443));
-  memcpy(d.cc_algo, "cubic", 5);
+  // Per-process aggregates have no single endpoint; report unspecified AF_INET addresses.
+  fill_sockaddr_in(d.local, 0, 0);
+  fill_sockaddr_in(d.remote, 0, 0);
   snprintf(d.pname, sizeof d.pname, "%s", s.comm);
   d.uid = s.uid;
   d.ifnet_properties = kWifiNonLocal;
@@ -354,8 +358,8 @@ void fill_udp_desc(UdpDesc& d, const proc::NetSnapshot& s) {
   d.eupid = d.upid;
   d.start_timestamp = proc::start_abstime_of(s.pid);
   d.timestamp = now;
-  fill_sockaddr_in(d.local, htonl(0x0a00020fu), htons(49152 + (s.pid & 0x3fff)));
-  fill_sockaddr_in(d.remote, htonl(0x01010101u), htons(53));
+  fill_sockaddr_in(d.local, 0, 0);
+  fill_sockaddr_in(d.remote, 0, 0);
   d.ifindex = kInterfaceIndex;
   d.pid = static_cast<uint32_t>(s.pid);
   snprintf(d.pname, sizeof d.pname, "%s", s.comm);
@@ -366,6 +370,10 @@ void fill_udp_desc(UdpDesc& d, const proc::NetSnapshot& s) {
 
 bool is_announced(const CtlSocket& s, uint64_t ref) {
   return std::find(s.announced.begin(), s.announced.end(), ref) != s.announced.end();
+}
+
+bool is_removed(const CtlSocket& s, uint64_t ref) {
+  return std::find(s.removed.begin(), s.removed.end(), ref) != s.removed.end();
 }
 
 void ensure_announced(CtlSocket& s, uint32_t provider, uint64_t filter, uint64_t ref) {
@@ -453,6 +461,7 @@ void handle_message(CtlSocket& s, const uint8_t* data, size_t len) {
   auto matches = [&](const NstatWatch& w, const proc::NetSnapshot& sn) {
     if (self_only && sn.pid != self_pid) return false;
     if (w.target_pid > 0 && sn.pid != w.target_pid) return false;
+    if (is_removed(s, make_srcref(w.provider, sn.pid))) return false;
     if (w.provider == 2) return (sn.tcp_rx_bytes | sn.tcp_tx_bytes) != 0;
     if (w.provider == 4) return (sn.udp_rx_bytes | sn.udp_tx_bytes) != 0;
     return false;
@@ -468,6 +477,7 @@ void handle_message(CtlSocket& s, const uint8_t* data, size_t len) {
       memcpy(&provider, data + 32, 4);
       if (len >= 40) memcpy(&target_pid, data + 36, 4);
       if (provider == 2 || provider == 4) {
+        std::erase_if(s.removed, [provider](uint64_t ref) { return (ref >> 32) == provider; });
         bool dup = false;
         for (auto& w : s.watches) {
           if (w.provider == provider) {
@@ -493,6 +503,7 @@ void handle_message(CtlSocket& s, const uint8_t* data, size_t len) {
         uint64_t ref = 0;
         memcpy(&ref, data + 16, 8);
         std::erase(s.announced, ref);
+        if (!is_removed(s, ref)) s.removed.push_back(ref);
         MsgRemoved rem{{0, 10002, sizeof rem, 0}, ref};
         send_pkt(s.peer, &rem, sizeof rem);
       }
@@ -522,7 +533,7 @@ void handle_message(CtlSocket& s, const uint8_t* data, size_t len) {
         uint32_t prov = static_cast<uint32_t>(srcref >> 32);
         int32_t pid = static_cast<int32_t>(srcref & 0xffffffffu);
         bool sent_one = false;
-        if (!self_only || pid == self_pid) {
+        if ((!self_only || pid == self_pid) && !is_removed(s, srcref)) {
           for (const auto& sn : snaps) {
             if (sn.pid == pid && (prov == 2 || prov == 4)) {
               emit_source(s.peer, rtype, hdr.context, prov, sn);
@@ -1895,10 +1906,7 @@ void necp_after_fork() { g_ctl_lock.unlock(); g_necp_lock.unlock(); }
 void necp_reset(NecpReset how) {
   {
     std::lock_guard<std::mutex> lock(g_ctl_lock);
-    if (how == NecpReset::Exec) {
-      g_ctl_sockets.clear();
-      g_has_nstat.store(false, std::memory_order_release);
-    } else if (how == NecpReset::Fork) {
+    if (how == NecpReset::Exec || how == NecpReset::Fork) {
       for (const auto& s : g_ctl_sockets)
         if (s.peer >= 0) close(s.peer);
       g_ctl_sockets.clear();

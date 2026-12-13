@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -1192,9 +1193,37 @@ Sys eventlink_wait_trap(const uint64_t* a, bool signal) {
 
 }  // namespace
 
-// The guest has one virtual disk and one external interface. Count successful
-// guest transfers, excluding pipes, Mach traffic and host-side bookkeeping.
-static Sys transfer(int fd, bool write, Sys result) {
+static bool is_loopback_addr(const sockaddr_storage& ss) {
+  if (ss.ss_family == AF_INET)
+    return (ntohl(reinterpret_cast<const sockaddr_in&>(ss).sin_addr.s_addr) >> 24) == 127;
+  if (ss.ss_family == AF_INET6) {
+    const in6_addr& a6 = reinterpret_cast<const sockaddr_in6&>(ss).sin6_addr;
+    static constexpr uint8_t kV6Lo[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    static constexpr uint8_t kV4Map[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    return memcmp(a6.s6_addr, kV6Lo, 16) == 0 ||
+           (memcmp(a6.s6_addr, kV4Map, 12) == 0 && a6.s6_addr[12] == 127);
+  }
+  return false;
+}
+
+static bool is_loopback_darwin_addr(uint64_t addr, uint64_t len) {
+  if (!addr || len < 8 || !vm::range_in_guest(addr, len < 28 ? len : 28)) return false;
+  const auto* p = gp<uint8_t>(addr);
+  uint8_t af = p[1];
+  if (af == 2 /*AF_INET*/ && len >= 8) return p[4] == 127;
+  if (af == 30 /*Darwin AF_INET6*/ && len >= 24) {
+    static constexpr uint8_t kV6Lo[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    static constexpr uint8_t kV4Map[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    return memcmp(p + 8, kV6Lo, 16) == 0 || (memcmp(p + 8, kV4Map, 12) == 0 && p[20] == 127);
+  }
+  return false;
+}
+
+// Count successful guest file I/O (virtual disk) and IPv4/IPv6 socket transfers,
+// excluding pipes, Mach traffic and host-side bookkeeping. TCP packet counts are
+// estimated from byte lengths using a 1460-byte MSS; loopback transfers are charged
+// to lo0 rather than en0.
+static Sys transfer(int fd, bool write, Sys result, uint64_t darwin_peer = 0, uint64_t darwin_peer_len = 0) {
   if (result.err || !result.v0 || !identity::mac()) return result;
   struct stat st{};
   if (fstat(fd, &st)) return result;
@@ -1208,9 +1237,20 @@ static Sys transfer(int fd, bool write, Sys result) {
     if (!getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) && (domain == AF_INET || domain == AF_INET6)) {
       len = sizeof type;
       bool is_tcp = getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_STREAM;
+      bool is_lo = is_loopback_darwin_addr(darwin_peer, darwin_peer_len);
+      if (!is_lo) {
+        sockaddr_storage ss{};
+        socklen_t slen = sizeof ss;
+        if (getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &slen) == 0) {
+          is_lo = is_loopback_addr(ss);
+        } else {
+          slen = sizeof ss;
+          if (getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &slen) == 0) is_lo = is_loopback_addr(ss);
+        }
+      }
       uint64_t pkts = is_tcp ? (result.v0 + 1459) / 1460 : 1;
       if (!pkts) pkts = 1;
-      proc::record_net(is_tcp, write, result.v0, pkts);
+      proc::record_net(is_tcp, write, is_lo, result.v0, pkts);
     }
   }
   return result;
@@ -2167,10 +2207,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       Sys r;
       if (net_call(n, a, &r)) {
         switch (n) {
-          case B_sendto: case B_sendto_nocancel: case B_sendmsg: case B_sendmsg_nocancel:
+          case B_sendto: case B_sendto_nocancel:
+            return transfer(a[0], true, r, a[4], a[5]);
+          case B_sendmsg: case B_sendmsg_nocancel:
             return transfer(a[0], true, r);
-          case B_recvfrom: case B_recvfrom_nocancel:
-            return (a[3] & 2) ? r : transfer(a[0], false, r);  // MSG_PEEK
+          case B_recvfrom: case B_recvfrom_nocancel: {
+            if (a[3] & 2) return r;  // MSG_PEEK
+            uint64_t plen = (a[4] && a[5] && vm::range_in_guest(a[5], 4)) ? *gp<uint32_t>(a[5]) : 0;
+            return transfer(a[0], false, r, a[4], plen);
+          }
           case B_recvmsg: case B_recvmsg_nocancel:
             return (a[2] & 2) ? r : transfer(a[0], false, r);
           default: return r;

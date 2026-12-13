@@ -70,12 +70,14 @@ inline constexpr int kMaxProcs = 512;
 int guest_pids(int32_t (&out)[kMaxProcs]);
 
 struct Transfers {
-  std::atomic<uint64_t> reads, writes, read_bytes, written_bytes, received, sent, packets_in, packets_out;
+  std::atomic<uint64_t> reads, writes, read_bytes, written_bytes;
+  std::atomic<uint64_t> received, sent, packets_in, packets_out;
+  std::atomic<uint64_t> lo_received, lo_sent, lo_packets_in, lo_packets_out;
 };
 Transfers& transfers();
 
-// Record a guest TCP/UDP socket transfer for both aggregate interface counters and per-process stats.
-void record_net(bool tcp, bool send, uint64_t bytes, uint64_t packets);
+// Record a guest TCP/UDP socket transfer for interface counters (en0 vs lo0) and per-process stats.
+void record_net(bool tcp, bool send, bool loopback, uint64_t bytes, uint64_t packets);
 
 struct NetSnapshot {
   int32_t pid;

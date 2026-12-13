@@ -1155,11 +1155,16 @@ int32_t host_pid_of(int32_t pid) {
   return p ? p->host_pid : -1;
 }
 
-void record_net(bool tcp, bool send, uint64_t bytes, uint64_t packets) {
+void record_net(bool tcp, bool send, bool loopback, uint64_t bytes, uint64_t packets) {
   if (!g) return;
   auto& t = g->transfers;
-  (send ? t.sent : t.received).fetch_add(bytes, std::memory_order_relaxed);
-  (send ? t.packets_out : t.packets_in).fetch_add(packets, std::memory_order_relaxed);
+  if (loopback) {
+    (send ? t.lo_sent : t.lo_received).fetch_add(bytes, std::memory_order_relaxed);
+    (send ? t.lo_packets_out : t.lo_packets_in).fetch_add(packets, std::memory_order_relaxed);
+  } else {
+    (send ? t.sent : t.received).fetch_add(bytes, std::memory_order_relaxed);
+    (send ? t.packets_out : t.packets_in).fetch_add(packets, std::memory_order_relaxed);
+  }
   Proc& p = self();
   if (tcp) {
     __atomic_fetch_add(send ? &p.tcp_tx_bytes : &p.tcp_rx_bytes, bytes, __ATOMIC_RELAXED);

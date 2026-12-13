@@ -38,6 +38,9 @@ void logf(const char* fmt, ...) {
   fputc('\n', stderr);
   abort();
 }
+namespace commpage {
+uint64_t absolute_time() { return 0; }
+}  // namespace commpage
 }  // namespace idroid
 
 using namespace idroid;
