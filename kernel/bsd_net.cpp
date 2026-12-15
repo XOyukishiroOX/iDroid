@@ -2130,6 +2130,18 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
   return Sys::fail(d::EBADF_);
 }
 
+bool net_is_internal_fd(int fd) {
+  if (fd < 0) return false;
+  {
+    std::lock_guard<std::mutex> lock(g_necp_lock);
+    if (fd == g_route_source) return true;
+  }
+  std::lock_guard<std::mutex> lock(g_ctl_lock);
+  for (const auto& s : g_ctl_sockets)
+    if (s.peer == fd) return true;
+  return false;
+}
+
 void net_fd_closed(int fd) {
   set_inert_ctl(fd, false);
   ctl_close(fd);

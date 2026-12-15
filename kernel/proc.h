@@ -99,7 +99,7 @@ struct Memory {
 };
 // Sum of non-PROT_NONE mappings within the guest address range (excludes ikernel's reservation).
 uint64_t guest_vsize(int host_pid);
-bool memory(int host_pid, Memory& out);
+bool memory(int host_pid, Memory& out, bool want_vsize = false);
 struct DiskIO {
   uint64_t read, written;
 };

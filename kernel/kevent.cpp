@@ -1960,6 +1960,17 @@ trap::Sys kqueue_create() {
   return trap::Sys::fail(d::ENOMEM_);
 }
 
+bool is_internal_fd(int fd) {
+  if (fd < 0) return false;
+  KevHold h;
+  if (fd == g_epoll) return true;
+  if (fd >= kEdgeFdMin) {
+    for (int i = 0; i < g_knote_end; ++i)
+      if (g_knotes[i].used && g_knotes[i].edge_fd == fd) return true;
+  }
+  return false;
+}
+
 // kevent(kq, changelist, nchanges, eventlist, nevents, timeout)
 // kevent64(kq, changelist, nchanges, eventlist, nevents, flags, timeout)
 // kevent_qos(kq, changelist, nchanges, eventlist, nevents, data_out, data_available, flags)

@@ -1152,13 +1152,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_sync: *out = Sys::ok(); return true;
     case B_chdir:
       e = path::chdir(gstr(a[0]));
-      if (!e) proc::set_cwd(path::cwd());
+      if (!e) proc::set_cwd(path::process_cwd());
       *out = e ? Sys::fail(e) : Sys::ok();
       return true;
     case B_fchdir:
       if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
       e = path::chdir(gpath);
-      if (!e) proc::set_cwd(path::cwd());
+      if (!e) proc::set_cwd(path::process_cwd());
       *out = e ? Sys::fail(e) : Sys::ok();
       return true;
     // The calling thread's own working directory; fd -1 gives it the process's again.

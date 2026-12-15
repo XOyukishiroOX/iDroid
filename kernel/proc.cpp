@@ -930,7 +930,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.coalition_id[0] = spawn_coal[0] ? spawn_coal[0] : (self().coalition_id[0] ? self().coalition_id[0] : 1);
     p.coalition_id[1] = spawn_coal[1] ? spawn_coal[1] : (self().coalition_id[1] ? self().coalition_id[1] : 2);
     p.start_abstime = commpage::absolute_time();
-    snprintf(p.cwd, sizeof p.cwd, "%s", self().cwd[0] ? self().cwd : "/");
+    const char* cur_cwd = path::cwd();
+    snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed || spawn_sandbox;
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
     else memcpy(p.container, self().container, sizeof p.container);
@@ -1083,7 +1084,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         }
         case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
         case 5:  // CHDIR
-          if (path::chdir(reinterpret_cast<const char*>(act + 8)) == 0) set_cwd(path::cwd());
+          if (path::chdir(reinterpret_cast<const char*>(act + 8)) == 0) set_cwd(path::process_cwd());
           break;
         default: ILOG(kMissing, "posix_spawn file action %d", type); break;
       }
@@ -1386,7 +1387,7 @@ uint64_t guest_vsize(int host_pid) {
 // Host page sizes vary. /proc reports KiB, while Mach and libproc use bytes.
 // Charge anonymous memory (including swapped pages) to the task, excluding
 // shared file mappings such as the dyld cache from its footprint.
-bool memory(int host_pid, Memory& out) {
+bool memory(int host_pid, Memory& out, bool want_vsize) {
   if (host_pid <= 0) return false;
   char path[64], line[256];
   snprintf(path, sizeof path, "/proc/%d/status", host_pid);
@@ -1410,8 +1411,10 @@ bool memory(int host_pid, Memory& out) {
   }
   fclose(f);
   if (!host_vmsize && !out.resident) return false;
-  uint64_t gv = guest_vsize(host_pid);
-  out.size = gv ? gv : out.resident;
+  if (want_vsize) {
+    uint64_t gv = guest_vsize(host_pid);
+    out.size = gv ? gv : out.resident;
+  }
   return true;
 }
 

@@ -18,12 +18,14 @@
 #include "darwin.h"
 #include "fileport.h"
 #include "identity.h"
+#include "kevent.h"
 #include "loader.h"
 #include "log.h"
 #include "path.h"
 #include "trap.h"
 #include "proc.h"
 #include "vm.h"
+#include "wifi.h"
 
 namespace idroid {
 extern char g_exe_path[1024];
@@ -155,6 +157,15 @@ bool host_to_guest_path(const char* hpath, char* out, size_t cap) {
   return false;
 }
 
+bool is_hidden_fd(int32_t target, int32_t caller, int fd, int self_dir_fd = -1) {
+  if (fd < 0 || fd == self_dir_fd || fd == kLogFd) return true;
+  if (target == caller) {
+    return fileport::is_internal_fd(fd) || proc::is_image_fd(fd) ||
+           kevent::is_internal_fd(fd) || net_is_internal_fd(fd) || wifi::is_internal_fd(fd);
+  }
+  return fd >= fileport::kPrivate;
+}
+
 }  // namespace
 
 // proc_info_extended_id(callnum, pid, flavor, flags, ext_id, arg, buffer, buffersize): the
@@ -261,8 +272,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           while (dirent* ent = readdir(dir)) {
             if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
             int fd = atoi(ent->d_name);
-            if (fd < 0 || fd == self_dir_fd || fd == kLogFd || fd >= 900) continue;
-            if (pid == caller && fileport::is_endpoint(fd)) continue;
+            if (is_hidden_fd(pid, caller, fd, self_dir_fd)) continue;
             char fpath[96];
             snprintf(fpath, sizeof fpath, "/proc/%d/fd/%d", hp, fd);
             struct stat st{};
@@ -415,7 +425,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           };
           char gcwd[512] = "/";
           if (pid == caller) {
-            snprintf(gcwd, sizeof gcwd, "%s", path::cwd());
+            snprintf(gcwd, sizeof gcwd, "%s", path::process_cwd());
           } else {
             proc::cwd_of(pid, gcwd, sizeof gcwd);
           }
@@ -449,7 +459,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (hp <= 0) return Sys::fail(d::ESRCH_);
       if (!can_inspect(t, caller)) return Sys::fail(d::EPERM_);
       int fd = static_cast<int>(a[3]);
-      if (fd < 0 || fd == kLogFd || fd >= 900 || (t == caller && fileport::is_endpoint(fd)))
+      if (is_hidden_fd(t, caller, fd))
         return Sys::fail(d::EBADF_);
       char fpath[96];
       snprintf(fpath, sizeof fpath, "/proc/%d/fd/%d", hp, fd);
