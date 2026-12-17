@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -117,6 +118,26 @@ int main() {
   printf("shareabletest:\n");
   check(failed_write_preserves_source(vm::kPage), "short write preserves the writable source");
   check(failed_write_preserves_source(8 * vm::kPage), "failed sparse write preserves the writable source");
+  // A borrowed file must have space for future writes even on untouched
+  // pages. A memfd gives a deterministic block count without filling a disk.
+  {
+    const size_t len = 8 * vm::kPage;
+    const int rw = PROT_READ | PROT_WRITE;
+    int fd = static_cast<int>(syscall(SYS_memfd_create, "shareabletest", 1 /* MFD_CLOEXEC */));
+    void* src = mmap(nullptr, len, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    struct stat st{};
+    bool ok = src != MAP_FAILED && fd >= 0 && ftruncate(fd, len) == 0 &&
+              vm::make_shareable(reinterpret_cast<uint64_t>(src), len, rw, fd) &&
+              fstat(fd, &st) == 0 && static_cast<size_t>(st.st_blocks) * 512 >= len;
+    if (ok) {
+      static_cast<volatile uint8_t*>(src)[len - 1] = 0xA5;
+      uint8_t byte = 0;
+      ok = pread(fd, &byte, 1, len - 1) == 1 && byte == 0xA5;
+    }
+    check(ok, "borrowed backing reserves untouched pages before their first write");
+    if (fd >= 0) close(fd);
+    if (src != MAP_FAILED) munmap(src, len);
+  }
   constexpr uint64_t kLen = 32ull << 20;  // 32 MiB sparse anonymous region
   const long hpage_raw = sysconf(_SC_PAGESIZE);
   const size_t hpage = hpage_raw > 0 ? static_cast<size_t>(hpage_raw) : 4096u;

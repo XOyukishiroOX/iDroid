@@ -646,7 +646,12 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot, int backing_fd) {
   const ShareSource kind = classify_share_source(addr, len);
   if (kind == ShareSource::kAlreadyShared) return true;
   int fd = backing_fd;
-  if (fd < 0) {
+  if (fd >= 0) {
+    // ftruncate alone leaves holes: a first store through either alias could
+    // SIGBUS on a full filesystem. Reserve blocks before publishing the file.
+    // A local memfd needs no disk reservation and can stay sparse.
+    if (fallocate(fd, 0, 0, static_cast<off_t>(len)) != 0) return false;
+  } else {
     fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-twice", 1 /*MFD_CLOEXEC*/));
     if (fd < 0) return false;
     if (ftruncate(fd, static_cast<off_t>(len)) != 0) {
