@@ -10,7 +10,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 
-/** IAV1/IHV1 framing, levels and decoder bookkeeping. No Android runtime or hardware required. */
+/** Video packet framing, levels and decoder bookkeeping. No Android runtime or hardware required. */
 public final class AvcProtocolTest {
     private static final byte[] IDR = {0, 0, 0, 1, 0x65, 9};
     private static final byte[] SLICE = {0, 0, 1, 0x41, 8};
@@ -171,6 +171,38 @@ public final class AvcProtocolTest {
         if (!Arrays.equals(dst, expected)) throw new AssertionError("cropped interleaved P010");
     }
 
+    private static ByteBuffer packet(int magic, String record) {
+        return ByteBuffer.allocate(256).putInt(magic | 0x80000000).putInt(1280).putInt(720)
+                .putInt(record.length() / 2).put(hex(record));
+    }
+
+    private static void packets() throws IOException {
+        int vp9 = 0x49565039, av1 = 0x49414f31;
+        for (boolean vp : new boolean[]{true, false}) {
+            for (boolean ten : new boolean[]{false, true}) {
+                String config = vp ? (ten ? "01000000021fa20202010000" : "01000000001f820202010000")
+                        : (ten ? "81054c00" : "81050c00");
+                byte[] picture = hex(vp ? "82498342" : "12000a0160");
+                ByteBuffer data = packet(vp ? vp9 : av1, config);
+                sample(data, 1, picture);
+                AvcProtocol stream = open(data.putInt(0));
+                if (stream.vp9 != vp || stream.av1 == vp || stream.tenBit != ten || !stream.surfaces
+                        || (vp ? stream.csd0 != null : !ByteBuffer.wrap(hex(config)).equals(stream.csd0)))
+                    throw new AssertionError("Packet codec configuration");
+                submit(stream, 1, picture);
+                if (stream.takeTag(1000) != 1 || stream.readSample() != 0) throw new AssertionError("packet tag");
+                stream.checkReply(true, false);
+            }
+        }
+        reject("truncated vpcC", IOException.class, () -> open(packet(vp9, "01000000")));
+        reject("VP9 4:4:4", IOException.class, () -> open(packet(vp9, "01000000011f860202010000")));
+        reject("AV1 12-bit", IOException.class, () -> open(packet(av1, "81056c00")));
+        reject("AV1 version", IOException.class, () -> open(packet(av1, "82050c00")));
+        ByteBuffer invalid = packet(av1, "");
+        sample(invalid, 1, new byte[]{(byte) 0x80});
+        reject("invalid OBU", IOException.class, () -> open(invalid).readSample());
+    }
+
     public static void main(String[] args) throws IOException {
         // AVC is independent. Main alone cannot guarantee Main 10 before the SPS arrives.
         int[] masks = {0x80, 0x81, 0x80, 0x81, 0x80, 0x81, 0x82, 0x83};
@@ -179,6 +211,7 @@ public final class AvcProtocolTest {
                 throw new AssertionError("decoder admission " + i);
         videoRange();
         hevc();
+        packets();
         p010();
         croppedP010();
         ByteBuffer data = header();
