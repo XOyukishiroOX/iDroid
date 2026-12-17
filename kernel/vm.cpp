@@ -581,15 +581,17 @@ ShareSource classify_share_source(uint64_t addr, uint64_t len) {
   return (all_private_anon && covered >= end) ? ShareSource::kPrivateAnon : ShareSource::kOther;
 }
 
-// Copies only populated (present or swap-backed) host pages of private anonymous [addr, addr+len)
-// into `fd` via /proc/self/pagemap so untouched pages stay sparse in the memfd while zram-swapped
-// pages are still faulted in and preserved. Returns false if pagemap cannot be read.
-bool copy_populated_pages(int fd, uint64_t addr, uint64_t len) {
+// For private anonymous memory, copy only present or swapped pages so untouched
+// pages stay sparse. An unavailable pagemap calls for a full copy. A failed
+// write must abort the replacement, even if the file already has the right size.
+bool copy_share_source(int fd, uint64_t addr, uint64_t len, ShareSource kind) {
+  auto copy_all = [&] { return pwrite_all(fd, reinterpret_cast<const uint8_t*>(addr), len, 0); };
   const long hpage_raw = sysconf(_SC_PAGESIZE);
   const uint64_t hpage = hpage_raw > 0 ? static_cast<uint64_t>(hpage_raw) : 4096ull;
-  if (len < 4 * kPage || ((addr | len) & (hpage - 1)) != 0) return false;
+  if (kind != ShareSource::kPrivateAnon || len < 4 * kPage || ((addr | len) & (hpage - 1)) != 0)
+    return copy_all();
   int pm = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
-  if (pm < 0) return false;
+  if (pm < 0) return copy_all();
 
   constexpr size_t kBatch = 2048;
   constexpr uint64_t kPresentOrSwap = (1ull << 63) | (1ull << 62);
@@ -607,7 +609,7 @@ bool copy_populated_pages(int fd, uint64_t addr, uint64_t len) {
       if (r < 0 && errno == EINTR) continue;
       if (r <= 0) {
         close(pm);
-        return false;
+        return copy_all();
       }
       got_bytes += static_cast<size_t>(r);
     }
@@ -623,9 +625,8 @@ bool copy_populated_pages(int fd, uint64_t addr, uint64_t len) {
       const uint64_t off = (base + i) * hpage;
       const size_t chunk = (j - i) * static_cast<size_t>(hpage);
       if (!pwrite_all(fd, reinterpret_cast<const uint8_t*>(addr + off), chunk, off)) {
-        for (uint64_t o = off; o < off + chunk; o += hpage)
-          (void)!pwrite(fd, reinterpret_cast<const void*>(addr + o), static_cast<size_t>(hpage),
-                        static_cast<off_t>(o));
+        close(pm);
+        return false;
       }
       i = j;
     }
@@ -659,15 +660,8 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot, int backing_fd) {
   g_holding = 1;
   // Read-only while its bytes move, so they are the same in the file as in the memory it
   // replaces.
-  mprotect(at, len, PROT_READ);
-  const bool sparse_ok = (kind == ShareSource::kPrivateAnon) && copy_populated_pages(fd, addr, len);
-  if (!sparse_ok &&
-      !pwrite_all(fd, static_cast<const uint8_t*>(at), static_cast<size_t>(len), 0)) {
-    // Some of it cannot be read: page by page, and such a page stays zero.
-    for (uint64_t o = 0; o < len; o += kPage)
-      (void)!pwrite(fd, reinterpret_cast<void*>(addr + o), kPage, static_cast<off_t>(o));
-  }
-  const bool ok = mmap(at, len, prot, MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED;
+  const bool ok = mprotect(at, len, PROT_READ) == 0 && copy_share_source(fd, addr, len, kind) &&
+                  mmap(at, len, prot, MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED;
   if (!ok) mprotect(at, len, prot);
   memobj::bump_maps_gen();
   if (backing_fd < 0) close(fd);

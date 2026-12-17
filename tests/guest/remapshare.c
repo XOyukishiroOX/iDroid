@@ -94,6 +94,28 @@ int main(void) {
     vm_deallocate(self, view, len);
   }
 
+  // A copy of a shared alias must keep the old bytes even on pages the copy
+  // hasn't written to. A clean MAP_PRIVATE page would still follow the file.
+  vm_address_t snapshot = 0;
+  vm_prot_t cur = 0, max = 0;
+  a[off] = 0x5A;
+  kr = vm_remap(self, &snapshot, len, 0, VM_FLAGS_ANYWHERE, self, (vm_address_t)(b + off),
+                TRUE, &cur, &max, VM_INHERIT_COPY);
+  if (kr) {
+    printf("copy remapped pages: kr %d\n", kr);
+    bad = 1;
+  } else {
+    volatile uint8_t* copy = (volatile uint8_t*)snapshot;
+    a[off] = 0xA5;
+    if (copy[0] != 0x5A || b[off] != 0xA5) {
+      printf("copy followed a write through the original mapping\n");
+      bad = 1;
+    }
+    copy[0] = 0x33;
+    bad |= a[off] != 0xA5;
+    vm_deallocate(self, snapshot, len);
+  }
+
   // JavaScriptCore writes through an alias and executes from the original mapping,
   // including when the original view is RX and the alias is remapped RW (W^X).
   uint8_t* code = mmap(NULL, k, PROT_READ | PROT_WRITE | PROT_EXEC,

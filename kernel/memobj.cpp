@@ -1928,15 +1928,24 @@ bool share_range(uint64_t start, uint64_t len, uint64_t dst, const MapInfo* firs
       // A later mach_make_memory_entry_64 can export either alias. Give them
       // exportable backing now: replacing just the exported mapping then would
       // leave the original writer on different pages (launchservicesd's seeds
-      // would never reach WindowServer). Keep local sharing if out of entries.
+      // would never reach WindowServer).
       int idx = 0;
       int fd = new_backing(n, &idx, /*immutable=*/false);
-      bool ok = vm::make_shareable(p, n, mi.prot, fd);
+      bool ok = false;
       if (fd >= 0) {
+        ok = vm::make_shareable(p, n, mi.prot, fd);
         close(fd);
-        port_gone(idx);  // The mapping now keeps the backing alive.
+        if (ok) {
+          port_gone(idx);  // The mapping now keeps the backing alive.
+        } else {
+          // No mapping or port was published. Reclaim any partial file now.
+          shm::Hold h(g->lock);
+          free_entry(idx);
+        }
       }
-      if (!ok) return false;
+      // Allocation or writing can fail independently (e.g. a sparse file on
+      // a full filesystem). Keep local sharing via memfd in either case.
+      if (!ok && !vm::make_shareable(p, n, mi.prot)) return false;
     }
     if (!vm::share_at(p, n, dst + (p - start))) return false;
     p += n;
@@ -1966,15 +1975,14 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   const bool shared = !copy && share_range(start, len, addr, &mi);
   if (shared) {
     done = true;
-  } else if (whole && mi.path[0] == '/') {
-    // File-backed (shared cache, a memory entry): map the same file pages, shared for a
-    // memory entry without copy, private otherwise; code stays executable.
+  } else if (whole && mi.path[0] == '/' && !(copy && mi.shared)) {
+    // A clean MAP_PRIVATE page can still see writes through a shared alias.
+    // Copies of shared mappings need the anonymous snapshot below, even if
+    // this particular alias is read-only.
     int fd = open(mi.path, (mi.prot & PROT_WRITE) && mi.shared ? O_RDWR | O_CLOEXEC : O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
-      int mf = (mi.shared && !copy ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED;
-      int prot = mi.prot;
-      if (!mi.shared) prot |= mi.prot & PROT_WRITE;
-      void* r = mmap(reinterpret_cast<void*>(addr), len, prot, mf, fd,
+      int mf = (mi.shared ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED;
+      void* r = mmap(reinterpret_cast<void*>(addr), len, mi.prot, mf, fd,
                      static_cast<off_t>(mi.offset + (start - mi.lo)));
       close(fd);
       done = r != MAP_FAILED;
@@ -1985,12 +1993,19 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
     }
   }
   if (!done) {
-    // Anonymous memory: a copy (sharing would need the source moved into a file).
+    // Take a snapshot independent of any later writes to the source.
     if (!copy) ILOG(kMissing, "mach_vm_remap %#llx: shared remap of anonymous memory done as a copy",
                     (unsigned long long)src);
-    mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+      vm::release(addr, len);
+      return 3;  // KERN_NO_SPACE
+    }
     safe_copy_from_guest(reinterpret_cast<void*>(addr), start, len, -1);
-    mprotect(reinterpret_cast<void*>(addr), len, mi.prot);
+    if (mprotect(reinterpret_cast<void*>(addr), len, mi.prot) != 0) {
+      vm::release(addr, len);
+      return 2;  // KERN_PROTECTION_FAILURE
+    }
   }
   if (!shared) bump_maps_gen();
   *addr_io = addr + off_in_page;
