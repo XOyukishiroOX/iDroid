@@ -359,7 +359,7 @@ Sys open_microphone(int dflags, bool demand) {
   return host(fd);
 }
 
-// Guard private reply sockets across guest fork, close, dup and exec.
+// Guard private reply sockets and video fences across guest fork, close, dup and exec.
 Lock g_open_lock;
 std::vector<int> g_pending_opens;
 bool g_execing;
@@ -1906,6 +1906,43 @@ UlockWaiters g_ulock_waiters[kUlockSlots];
 Lock g_ulock_waiters_lock;
 
 }  // namespace
+
+// Serialize pipe creation and retirement with fork, never a socket or
+// fence wait. The high slots also keep guest fd operations off the pipe.
+VideoFence::VideoFence() {
+  Hold hold(g_open_lock);
+  int pair[2];
+  if (g_execing || pipe2(pair, O_CLOEXEC | O_NONBLOCK)) return;
+  reader = fcntl(pair[0], F_DUPFD_CLOEXEC, fileport::kPrivate);
+  if (reader >= 0) writer = fcntl(pair[1], F_DUPFD_CLOEXEC, fileport::kPrivate);
+  close(pair[0]);
+  close(pair[1]);
+  if (writer < 0) {
+    if (reader >= 0) close(std::exchange(reader, -1));
+    return;
+  }
+  g_pending_opens.push_back(reader);
+  g_pending_opens.push_back(writer);
+  ++g_opening;
+}
+
+void VideoFence::drop_reader() {
+  Hold hold(g_open_lock);
+  std::erase(g_pending_opens, reader);
+  close(std::exchange(reader, -1));
+}
+
+VideoFence::~VideoFence() {
+  if (writer < 0) return;
+  Hold hold(g_open_lock);
+  if (reader >= 0) {
+    std::erase(g_pending_opens, reader);
+    close(reader);
+  }
+  std::erase(g_pending_opens, writer);
+  close(writer);
+  --g_opening;
+}
 
 // SETEXEC can otherwise replace a descriptor under an outstanding flock
 // and unmap the waiting thread's stack before the syscall returns.

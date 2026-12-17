@@ -2,12 +2,26 @@
 #pragma once
 
 #include <errno.h>
-#include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+namespace idroid::trap {
+
+// Both ends are private descriptors, tracked alongside pending opens so a
+// guest fork drops them before the child can run or wait on the parent.
+struct VideoFence {
+  int reader = -1, writer = -1;
+  VideoFence();
+  ~VideoFence();
+  VideoFence(const VideoFence&) = delete;
+  VideoFence& operator=(const VideoFence&) = delete;
+  void drop_reader();
+};
+
+}  // namespace idroid::trap
 
 namespace idroid::avc {
 
@@ -20,18 +34,13 @@ namespace idroid::avc {
 enum class Transfer { Fallback, Complete, Failed };
 
 inline Transfer write_surface(int socket, int ram, uint32_t start, uint32_t uv) {
-  int fence[2];
-  if (pipe2(fence, O_CLOEXEC | O_NONBLOCK)) return Transfer::Fallback;
+  trap::VideoFence fence;
   uint8_t mode = 1;
-  if (write(fence[1], &mode, 1) != 1) {
-    close(fence[0]);
-    close(fence[1]);
-    return Transfer::Fallback;
-  }
+  if (fence.writer < 0 || write(fence.writer, &mode, 1) != 1) return Transfer::Fallback;
 
   uint32_t offsets[] = {__builtin_bswap32(start), __builtin_bswap32(uv)};
   iovec io[] = {{&mode, 1}, {offsets, sizeof offsets}};
-  int rights[] = {fence[0], ram};
+  int rights[] = {fence.reader, ram};
   alignas(cmsghdr) char data[CMSG_SPACE(sizeof rights)]{};
   msghdr message{};
   message.msg_iov = io;
@@ -51,19 +60,16 @@ inline Transfer write_surface(int socket, int ram, uint32_t start, uint32_t uv) 
     uint8_t token;
     ssize_t n;
     do {
-      n = read(fence[0], &token, 1);
+      n = read(fence.reader, &token, 1);
     } while (n < 0 && errno == EINTR);
-    close(fence[0]);
     if (n != 1) {
       // The worker has started copying. A socket timeout or an interrupted
       // poll is not evidence that its independent memory writes stopped.
-      pollfd writer{fence[1], 0, 0};
+      fence.drop_reader();
+      pollfd writer{fence.writer, 0, 0};
       while (poll(&writer, 1, -1) < 0 && errno == EINTR) {}
     }
-  } else {
-    close(fence[0]);
   }
-  close(fence[1]);
   if (sent <= 0) return Transfer::Fallback;
   return done ? Transfer::Complete : Transfer::Failed;
 }
