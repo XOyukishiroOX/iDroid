@@ -55,11 +55,20 @@ struct Entry {
 };
 
 constexpr int kEntries = 4096;
+// Sparse remaps can reserve a lot of disk long before the entry limit.
+// Charge new reservations, not live bytes, to avoid rescanning live aliases.
+constexpr uint64_t kCollectBytes = 64ull << 20;
 constexpr int kRemoteMaps = 512;
 constexpr uint64_t kRemoteLo = 0x410000000ull;  // inside unused [kDefaultRangeEnd, kHeapRangeLo) gap
 constexpr uint64_t kRemoteHi = 0x4f0000000ull;
 constexpr uint64_t kCowMinSize = 64 * 1024;  // minimum size for zero-copy CoW snapshots
 constexpr uint64_t kHostPage = 4096;
+
+// Mach VM results (kern_return_t).
+constexpr int kKernInvalidAddress = 1;
+constexpr int kKernProtectionFailure = 2;
+constexpr int kKernResourceShortage = 6;
+constexpr int kKernNoAccess = 8;
 
 struct RemoteMap {
   // 0 = free, 1 = pending (holds +1 ref on entry_id), 2 = busy (realizing/cancelling/trimming),
@@ -78,6 +87,7 @@ struct Table {
   shm::Lock lock;
   int32_t used;        // entries in use
   int32_t collect_at;  // collect when `used` reaches this
+  std::atomic<uint64_t> reserved_since_scan;
   int32_t collect_owner_pid;
   int64_t collect_started_ns;
   uint64_t collect_token;
@@ -333,8 +343,18 @@ bool scan_mapped_entries(bool (&mapped)[kEntries]) {
 void collect_unlocked(uint64_t claim_token = 0) {
   bool cand[kEntries] = {};
   uint32_t cand_gen[kEntries] = {};
+  int freed = 0;
   {
     shm::Hold h(g->lock);
+    g->reserved_since_scan.store(0, std::memory_order_relaxed);
+    // A view has no file of its own. Drop its root reference before
+    // selecting candidates, or its file needs a second scan to go away.
+    for (int i = 1; i < kEntries; ++i)
+      if (g->entries[i].used && g->entries[i].backing > 0 &&
+          __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0) {
+        free_entry(i);
+        ++freed;
+      }
     for (int i = 1; i < kEntries; ++i) {
       if (g->entries[i].used && g->entries[i].backing == 0 &&
           __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0) {
@@ -345,18 +365,10 @@ void collect_unlocked(uint64_t claim_token = 0) {
   }
   bool mapped[kEntries] = {};
   const bool complete = scan_mapped_entries(mapped);
-  int freed = 0;
   int used = 0;
   {
     shm::Hold h(g->lock);
     if (complete) {
-      // Free unreferenced sub-range views first so their backing refs drop in the same pass.
-      for (int i = 1; i < kEntries; ++i)
-        if (g->entries[i].used && g->entries[i].backing > 0 &&
-            __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0) {
-          free_entry(i);
-          ++freed;
-        }
       for (int i = 1; i < kEntries; ++i)
         if (cand[i] && g->entries[i].used && g->entries[i].gen == cand_gen[i] &&
             g->entries[i].backing == 0 &&
@@ -374,6 +386,11 @@ void collect_unlocked(uint64_t claim_token = 0) {
   ILOG(kVm, "memory entries: %d freed, %d in use%s", freed, used, complete ? "" : " (a process could not be read)");
 }
 
+bool collection_due() {
+  return (g->collect_at && g->used >= g->collect_at) ||
+         g->reserved_since_scan.load(std::memory_order_relaxed) >= kCollectBytes;
+}
+
 uint64_t claim_threshold_collect() {
   struct timespec ts {};
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -381,7 +398,7 @@ uint64_t claim_threshold_collect() {
   const int32_t self = static_cast<int32_t>(getpid());
   shm::Hold h(g->lock);
   if (g->collect_at == 0) g->collect_at = 1024;
-  if (g->used < g->collect_at) return 0;
+  if (!collection_due()) return 0;
   const int32_t owner = g->collect_owner_pid;
   if (owner != 0 &&
       (kill(owner, 0) == 0 || errno == EPERM) &&
@@ -427,18 +444,17 @@ void reclaim_dead_remote() {
   }
 }
 
-// Snapshot mutable entries, and handle immutable executable mappings when
-// Android SELinux denies PROT_EXEC on the backing file.
-bool map_private_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offset, int prot) {
+// Read and protect the complete snapshot before touching the destination.
+int stage_private_from_fd(int fd, uint64_t len, uint64_t offset, int prot, void** out) {
   void* staging = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (staging == MAP_FAILED) return false;
+  if (staging == MAP_FAILED) return kKernResourceShortage;
   for (uint64_t done = 0; done < len;) {
     ssize_t got = pread(fd, static_cast<uint8_t*>(staging) + done, len - done,
                         static_cast<off_t>(offset + done));
     if (got <= 0) {
       if (got < 0 && errno == EINTR) continue;
       munmap(staging, len);
-      return false;
+      return kKernResourceShortage;
     }
     done += static_cast<uint64_t>(got);
   }
@@ -446,8 +462,37 @@ bool map_private_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offset, i
     __builtin___clear_cache(static_cast<char*>(staging), static_cast<char*>(staging) + len);
   if (mprotect(staging, len, prot) != 0) {
     munmap(staging, len);
-    return false;
+    return kKernProtectionFailure;
   }
+  *out = staging;
+  return 0;
+}
+
+int install_staged(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags, int prot, void* tmp) {
+  int kr = vm::map_staged(addr, len, mask, flags, prot, tmp);
+  if (kr) munmap(tmp, len);
+  else if (prot & PROT_EXEC)
+    __builtin___clear_cache(reinterpret_cast<char*>(*addr), reinterpret_cast<char*>(*addr + len));
+  return kr;
+}
+
+// SELinux may deny file execution with EACCES, a noexec mount with EPERM.
+bool exec_denied(int err) { return err == EACCES || err == EPERM; }
+
+// Check the mount/SELinux policy before replacing a fixed local mapping
+// or publishing a remote shared mapping which cannot fall back to a copy.
+int probe_exec(int fd, int prot, bool use_private) {
+  void* p = mmap(nullptr, vm::kPage, prot, use_private ? MAP_PRIVATE : MAP_SHARED, fd, 0);
+  if (p == MAP_FAILED) return exec_denied(errno) ? kKernProtectionFailure : 3;
+  munmap(p, vm::kPage);
+  return 0;
+}
+
+// Install over an existing reservation. A remote fault already owns its
+// pending slot and vm::map_staged would try to cancel that same slot.
+bool map_private_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offset, int prot) {
+  void* staging;
+  if (stage_private_from_fd(fd, len, offset, prot, &staging)) return false;
   void* moved = mremap(staging, len, len, MREMAP_MAYMOVE | MREMAP_FIXED,
                        reinterpret_cast<void*>(addr));
   if (moved == MAP_FAILED) {
@@ -482,7 +527,7 @@ bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offse
     bump_maps_gen();
     return true;
   }
-  if (use_private && (prot & PROT_EXEC) && errno == EACCES) {
+  if (use_private && (prot & PROT_EXEC) && exec_denied(errno)) {
     bool ok = map_private_from_fd(fd, addr, len, offset, prot);
     close(fd);
     if (!ok) return false;
@@ -524,7 +569,7 @@ bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t a
 }
 
 int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger::kNone) {
-  if (g->collect_at && g->used >= g->collect_at) {
+  if (collection_due()) {
     reclaim_dead_remote();
     if (uint64_t tok = claim_threshold_collect()) collect_unlocked(tok);
   }
@@ -544,6 +589,7 @@ int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger
   }
   if (idx < 0) {
     logf("ikernel: out of memory entries");
+    errno = ENOMEM;
     return -1;
   }
   char p[path::kMax + 64];
@@ -551,10 +597,14 @@ int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger
   file_of(idx, p, sizeof p);
   int fd = open(p, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd < 0 || ftruncate(fd, static_cast<off_t>(len)) != 0) {
-    logf("ikernel: memory entry %d of %llu bytes: %s", idx, (unsigned long long)len, strerror(errno));
+    int err = errno;
+    logf("ikernel: memory entry %d of %llu bytes: %s", idx, (unsigned long long)len, strerror(err));
     if (fd >= 0) close(fd);
-    shm::Hold h(g->lock);
-    free_entry(idx);
+    {
+      shm::Hold h(g->lock);
+      free_entry(idx);
+    }
+    errno = err;
     return -1;
   }
   *index = idx;
@@ -569,6 +619,7 @@ int snapshot_entry(int file_id, uint64_t offset, uint64_t len) {
   int idx = -1;
   int dst = new_backing(len, &idx, /*immutable=*/true);
   if (dst >= 0) {
+    const uint64_t size = len;
     off_t pos = static_cast<off_t>(offset);
     while (len) {
       ssize_t n = sendfile(dst, src, &pos, len);
@@ -581,6 +632,8 @@ int snapshot_entry(int file_id, uint64_t offset, uint64_t len) {
       shm::Hold h(g->lock);
       free_entry(idx);
       idx = -1;
+    } else {
+      g->reserved_since_scan.fetch_add(size, std::memory_order_relaxed);
     }
   }
   close(src);
@@ -688,12 +741,6 @@ bool writable_cow_range(uint64_t addr, uint64_t end) {
   }
   return true;
 }
-
-// What mach_vm_copy returns (kern_return_t).
-constexpr int kKernInvalidAddress = 1;
-constexpr int kKernProtectionFailure = 2;
-constexpr int kKernResourceShortage = 6;
-constexpr int kKernNoAccess = 8;
 
 // kSnapshot: one private mapping, readable and writable, covers the destination, which a
 // CoW snapshot may replace. kBytes: the bytes are copied into the mappings that are there.
@@ -1708,7 +1755,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       if (!allow_exec_rx) {
         close(fd);
         port_gone(static_cast<uint64_t>(idx));
-        return probe_err == EACCES ? 2 : 1;
+        return exec_denied(probe_err) ? 2 : 1;
       }
       if (!allow_exec_rw) {
         for (auto& s : slices) {
@@ -1765,7 +1812,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
           bump_maps_gen();
           close(fd);
           port_gone(static_cast<uint64_t>(idx));
-          return err == EACCES ? 2 : 1;
+          return exec_denied(err) ? 2 : 1;
         }
         if (s.prot & PROT_EXEC) {
           __builtin___clear_cache(reinterpret_cast<char*>(s.lo), reinterpret_cast<char*>(s.hi));
@@ -1853,22 +1900,29 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
     close(fd);
     return kKernResourceShortage;
   }
+  int prot = cur_prot ? cur_prot : PROT_READ;
+  // Clean MAP_PRIVATE pages would still follow writes through shared aliases.
+  bool snapshot = copy && !e.immutable;
+  if (!snapshot && (prot & PROT_EXEC) && (flags & 0x4000)) {
+    int kr = probe_exec(fd, prot, use_private);
+    if (kr && (!use_private || kr != kKernProtectionFailure)) {
+      close(fd);
+      return kr;
+    }
+    snapshot = kr != 0;
+  }
+  // Don't reserve over a fixed mapping before pread and mprotect succeed.
+  if (snapshot) {
+    void* tmp;
+    int kr = stage_private_from_fd(fd, len, file_off, prot, &tmp);
+    close(fd);
+    if (kr) return kr;
+    return install_staged(addr_io, len, mask, flags, prot, tmp);
+  }
   uint64_t addr = *addr_io;
   // Reserve the range like an anonymous allocation, then put the object there.
   int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
   if (kr) { close(fd); return kr; }
-  int prot = cur_prot ? cur_prot : PROT_READ;
-  // Clean MAP_PRIVATE pages would still follow writes through shared aliases.
-  if (copy && !e.immutable) {
-    bool ok = map_private_from_fd(fd, addr, len, file_off, prot);
-    close(fd);
-    if (!ok) {
-      vm::release(addr, len);
-      return 2;  // KERN_PROTECTION_FAILURE
-    }
-    *addr_io = addr;
-    return 0;
-  }
   // For immutable CoW snapshots >= kCowMinSize, map write-protected initially and track in
   // LocalMap so immediate client `mach_vm_copy` stays zero-copy; hold LocalGuard across
   // insertion and mmap so a concurrent write fault cannot consume the slot before mmap.
@@ -1898,7 +1952,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
     }
   }
   if (r == MAP_FAILED) {
-    if (use_private && (prot & PROT_EXEC) && err == EACCES) {
+    if (use_private && (prot & PROT_EXEC) && exec_denied(err)) {
       bool ok = map_private_from_fd(fd, addr, len, file_off, prot);
       close(fd);
       if (!ok) {
@@ -1913,7 +1967,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
     }
     close(fd);
     vm::release(addr, len);
-    return (!use_private && (prot & PROT_EXEC) && (err == EACCES || err == EPERM)) ? 2 : 3;
+    return (!use_private && (prot & PROT_EXEC) && exec_denied(err)) ? 2 : 3;
   }
   close(fd);
   if (prot & PROT_EXEC)
@@ -1926,6 +1980,32 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
 }
 
 namespace {
+
+// A later mach_make_memory_entry_64 can export either alias. Replacing just
+// the exported mapping then would disconnect the original writer (notably
+// launchservicesd's shared seeds) from WindowServer.
+bool make_exportable(uint64_t addr, uint64_t len, int prot) {
+  for (int attempt = 0; ; ++attempt) {
+    int idx = 0;
+    int fd = new_backing(len, &idx, /*immutable=*/false);
+    bool ok = fd >= 0 && vm::make_shareable(addr, len, prot, fd);
+    int err = errno;
+    if (fd >= 0) close(fd);
+    if (ok) {
+      port_gone(idx);  // The mapping now keeps the backing alive.
+      g->reserved_since_scan.fetch_add(len, std::memory_order_relaxed);
+      return true;
+    }
+    if (fd >= 0) {
+      shm::Hold h(g->lock);
+      free_entry(idx);  // No mapping or port was published.
+    }
+    // Retry once under storage pressure, outside both the table and VM locks.
+    if (attempt || (err != ENOSPC && err != EDQUOT)) return false;
+    reclaim_dead_remote();
+    collect_unlocked();
+  }
+}
 
 // mach_vm_remap without copy: the pages at [start, start + len) at dst too, so that a
 // write at either address is read at the other (AttributeGraph grows its table so and keeps
@@ -1945,27 +2025,8 @@ bool share_range(uint64_t start, uint64_t len, uint64_t dst, const MapInfo* firs
     if (!mi.shared) {
       const bool anonymous = mi.path[0] == 0 || mi.path[0] == '[';
       if (!anonymous || (mi.prot & PROT_EXEC)) return false;
-      // A later mach_make_memory_entry_64 can export either alias. Give them
-      // exportable backing now: replacing just the exported mapping then would
-      // leave the original writer on different pages (launchservicesd's seeds
-      // would never reach WindowServer).
-      int idx = 0;
-      int fd = new_backing(n, &idx, /*immutable=*/false);
-      bool ok = false;
-      if (fd >= 0) {
-        ok = vm::make_shareable(p, n, mi.prot, fd);
-        close(fd);
-        if (ok) {
-          port_gone(idx);  // The mapping now keeps the backing alive.
-        } else {
-          // No mapping or port was published. Reclaim any partial file now.
-          shm::Hold h(g->lock);
-          free_entry(idx);
-        }
-      }
-      // Allocation or writing can fail independently (e.g. a sparse file on
-      // a full filesystem). Keep local sharing via memfd in either case.
-      if (!ok && !vm::make_shareable(p, n, mi.prot)) return false;
+      // If exportable storage is unavailable, keep local sharing via memfd.
+      if (!make_exportable(p, n, mi.prot) && !vm::make_shareable(p, n, mi.prot)) return false;
     }
     if (!vm::share_at(p, n, dst + (p - start))) return false;
     p += n;
@@ -1991,10 +2052,8 @@ int stage_remap(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags,
     if (start + len > mi.hi || !share_range(start, len, reinterpret_cast<uint64_t>(tmp), &mi))
       kr = kKernInvalidAddress;
   }
-  if (!kr) kr = vm::map_staged(addr, len, mask, flags, mi.prot, tmp);
-  if (kr) munmap(tmp, len);
-  else if (mi.prot & PROT_EXEC)
-    __builtin___clear_cache(reinterpret_cast<char*>(*addr), reinterpret_cast<char*>(*addr + len));
+  if (!kr) return install_staged(addr, len, mask, flags, mi.prot, tmp);
+  munmap(tmp, len);
   return kr;
 }
 
@@ -2131,13 +2190,11 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
       port_gone(static_cast<uint64_t>(file_id));
       return 4;
     }
-    void* probe = mmap(nullptr, vm::kPage, eff_prot, MAP_SHARED, pfd, 0);
-    const int err = probe == MAP_FAILED ? errno : 0;
-    if (probe != MAP_FAILED) munmap(probe, vm::kPage);
+    int kr = probe_exec(pfd, eff_prot, /*use_private=*/false);
     close(pfd);
-    if (probe == MAP_FAILED) {
+    if (kr) {
       port_gone(static_cast<uint64_t>(file_id));
-      return (err == EACCES || err == EPERM) ? 2 : 3;
+      return kr;
     }
   }
   uint64_t file_off = e.base + offset;

@@ -679,12 +679,14 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot, int backing_fd) {
   // replaces.
   const bool ok = mprotect(at, len, PROT_READ) == 0 && copy_share_source(fd, addr, len, kind) &&
                   mmap(at, len, prot, MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED;
+  const int err = errno;
   if (!ok) mprotect(at, len, prot);
   memobj::bump_maps_gen();
   if (backing_fd < 0) close(fd);
   g_released_ns = monotonic_ns();
   g_holding = 0;
   syscall(SYS_futex, &g_holding, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+  if (!ok) errno = err;
   return ok;
 }
 
