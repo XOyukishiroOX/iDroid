@@ -23,21 +23,31 @@ final class VideoFrames implements Closeable {
     private final DataInputStream input;
     private final AvcProtocol stream;
     private final int luma;
-    private ByteBuffer mapped;
+    private ByteBuffer mapped, packed, reduced;
     private long device, inode;
     long direct;
 
+    // Keep the source resolution for ordinary video, including export and thumbnails.
+    // Aerial is display-only. A 2:3 reduction is useful only when both output axes
+    // still cover the whole panel. Never negotiate scaling without the native path.
     VideoFrames(LocalSocket peer, DataInputStream input, AvcProtocol stream) {
         this.peer = peer;
         this.input = input;
         this.stream = stream;
-        width = stream.width;
-        height = stream.height;
-        luma = width * height * (stream.tenBit ? 2 : 1);
+        int w = stream.width, h = stream.height;
+        if (stream.aerial && w % 48 == 0 && h % 6 == 0 && stream.panelWidth > 0 && stream.panelHeight > 0
+                && w / 3 * 2 >= stream.panelWidth && h / 3 * 2 >= stream.panelHeight && DisplayLink.LOADED) {
+            w = w / 3 * 2;
+            h = h / 3 * 2;
+        }
+        width = w;
+        height = h;
+        luma = w * h * (stream.tenBit && !stream.aerial ? 2 : 1);
     }
 
     private static native ByteBuffer map(int fd, int length);
     private static native void unmap(ByteBuffer data);
+    static native boolean reduce(ByteBuffer dst, ByteBuffer y, ByteBuffer u, ByteBuffer v, int width, int height);
 
     @Override public void close() {
         if (mapped != null) {
@@ -83,6 +93,25 @@ final class VideoFrames implements Closeable {
         }
     }
 
+    // A camera-style interleaved Cb view can end one component short.
+    // In that case cr is the parallel Cr view containing the final component.
+    private void scale(ByteBuffer dst, ByteBuffer y, ByteBuffer uv, ByteBuffer cr) throws IOException {
+        int w = stream.width, h = stream.height, size = w * h;
+        if (cr != null && reduce(dst, y.slice(), uv.slice(), cr.slice(), w, h)) return;
+        // Handle repacked (padded, planar or full-range) images too. The size
+        // of the VT pool cannot change once the first picture has been sent.
+        if (packed == null) packed = ByteBuffer.allocateDirect(size + size / 2);
+        packed.clear();
+        packed.put(y).put(uv);
+        if (cr != null) packed.put(cr.get(cr.limit() - 1));
+        packed.flip();
+        ByteBuffer py = packed.slice();
+        packed.position(size);
+        ByteBuffer pu = packed.slice();
+        packed.position(size + 1);
+        if (!reduce(dst, py, pu, packed.slice(), w, h)) throw new IOException("Invalid Aerial image");
+    }
+
     // The guest locks the pool buffer after receiving the tag. Send the
     // acknowledgement only after both planes have been written.
     void write(DataOutputStream out, int tag, ByteBuffer y, ByteBuffer uv, ByteBuffer cr)
@@ -103,13 +132,27 @@ final class VideoFrames implements Closeable {
                 offset = input.readInt();
                 check(memory, start, offset);
             }
-            int length = uv.remaining();
-            plane(memory, y, start);
-            plane(memory, uv, start + offset);
-            if (cr != null) {
-                // The interleaved Cb view may be missing its last Cr byte.
-                cr.position(cr.limit() - (luma / 2 - length));
-                plane(memory, cr, start + offset + length);
+            if (width != stream.width) {
+                if (memory != null && mapped != null && offset == luma) {
+                    mapped.position((int) start);
+                    scale(mapped.slice(), y, uv, cr);
+                } else {
+                    if (reduced == null) reduced = ByteBuffer.allocateDirect(luma + luma / 2);
+                    reduced.clear();
+                    scale(reduced, y, uv, cr);
+                    reduced.limit(luma);
+                    plane(memory, reduced, start);
+                    reduced.limit(reduced.capacity());
+                    plane(memory, reduced, start + offset);
+                }
+            } else {
+                int length = uv.remaining();
+                plane(memory, y, start);
+                plane(memory, uv, start + offset);
+                if (cr != null) {
+                    cr.position(cr.limit() - (luma / 2 - length));
+                    plane(memory, cr, start + offset + length);
+                }
             }
             if (memory != null) {
                 out.writeInt(1);

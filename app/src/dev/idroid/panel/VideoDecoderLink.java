@@ -151,7 +151,9 @@ final class VideoDecoderLink implements Closeable {
             while (!closed) {
                 LocalSocket peer = listener.accept();
                 synchronized (this) {
-                    // Never queue a new request behind a paused player.
+                    // The macOS wallpaper player prepares the next loop while
+                    // the current one is still playing. Never queue a new
+                    // request behind a paused player.
                     if (closed || current.size() >= (mac ? 2 : 1)) {
                         peer.close();
                         continue;
@@ -183,9 +185,14 @@ final class VideoDecoderLink implements Closeable {
             } catch (IOException ignored) {}
             // connect() alone cannot distinguish a busy listener. Only an admitted
             // client should take over from the guest's existing decoder factory.
-            socket.getOutputStream().write(available);
-            if ((available & ~AvcProtocol.SURFACES) == 0x80) return;
-            new Session().run(socket, available);
+            try (AerialDecoder aerial = mac
+                    ? AerialDecoder.open(path.getParentFile(), socket.getPeerCredentials().getPid()) : null) {
+                int mask = available;
+                if (aerial != null) mask |= AvcProtocol.AERIAL;
+                socket.getOutputStream().write(mask);
+                if ((mask & ~AvcProtocol.SURFACES) == 0x80) return;
+                new Session().run(socket, aerial, mask);
+            }
         } catch (EOFException ignored) {
             // The guest can abandon a session without draining it, e.g. on a seek.
         } catch (IOException | ErrnoException | RuntimeException e) {
@@ -277,8 +284,12 @@ final class VideoDecoderLink implements Closeable {
     // The guest knows the presentation times. A player can wait for each
     // picture before it submits the next sample, even with B frames.
     static boolean startDecoder(MediaCodec codec, MediaFormat format) {
+        return startDecoder(codec, format, false);
+    }
+
+    static boolean startDecoder(MediaCodec codec, MediaFormat format, boolean aerial) {
         if (Build.VERSION.SDK_INT >= 31
-                && MediaFormat.MIMETYPE_VIDEO_AVC.equals(format.getString(MediaFormat.KEY_MIME))) {
+                && (aerial || MediaFormat.MIMETYPE_VIDEO_AVC.equals(format.getString(MediaFormat.KEY_MIME)))) {
             String param = null;
             int value = 0;
             try {
@@ -304,11 +315,13 @@ final class VideoDecoderLink implements Closeable {
                 } catch (IllegalArgumentException | IllegalStateException e) {
                     if (e instanceof MediaCodec.CodecException && ((MediaCodec.CodecException) e)
                             .getErrorCode() == MediaCodec.CodecException.ERROR_RECLAIMED) throw e;
+                    if (aerial) return false;
                     Log.w(TAG, "AVC decode order unavailable, retrying the default configuration", e);
                     codec.reset();
                 }
             }
         }
+        if (aerial) return false;
         codec.configure(format, null, null, 0);
         codec.start();
         return false;
@@ -325,14 +338,15 @@ final class VideoDecoderLink implements Closeable {
         private long delivered;
         private boolean outputEos, fullRange, semiPlanar, p010;
 
-        void run(LocalSocket socket, int mask) throws IOException, ErrnoException {
+        void run(LocalSocket socket, AerialDecoder aerial, int mask) throws IOException, ErrnoException {
             DataInputStream in = new DataInputStream(socket.getInputStream());
             stream = new AvcProtocol(in);
             if (stream.surfaces && !mac) throw new IOException("Unexpected surface request");
             if ((stream.vp9 && (mask & AvcProtocol.VP9) == 0) || (stream.av1 && (mask & AvcProtocol.AV1) == 0))
                 throw new IOException("Unsupported video codec");
+            if (stream.aerial && aerial == null) throw new IOException("Aerial unavailable");
             frames = new VideoFrames(socket, in, stream);
-            p010 = stream.tenBit;
+            p010 = stream.tenBit && !stream.aerial;
             DataOutputStream out = new DataOutputStream(socket.getOutputStream());
             StructPollfd input = new StructPollfd();
             input.fd = socket.getFileDescriptor();
@@ -352,26 +366,42 @@ final class VideoDecoderLink implements Closeable {
             if (!stream.hevc && stream.pps != null) format.setByteBuffer("csd-1", stream.pps);
             // Only this worker accesses or releases the codec. close() just wakes the socket.
             if (closed) return;
-            codec = decoder(format, mime, stream.tenBit);
+            codec = stream.aerial ? aerial.codec : decoder(format, mime, stream.tenBit);
             try {
-                decodeOrder = startDecoder(codec, format);
-                semiPlanar = !p010 && format.getInteger(MediaFormat.KEY_COLOR_FORMAT)
+                decodeOrder = stream.aerial || startDecoder(codec, format);
+                semiPlanar = stream.aerial || !p010 && format.getInteger(MediaFormat.KEY_COLOR_FORMAT)
                         == CodecCapabilities.COLOR_FormatYUV420SemiPlanar;
                 if (!p010) packer = new CameraYuv(stream.width, stream.height, 0);
+                int layers = stream.aerial ? aerial.configure(stream) : 0;
                 Log.i(TAG, name + " decoder=" + codec.getName() + " output=" + frames.width + "x" + frames.height);
                 out.writeInt(p010 ? 10 : 0);
+                if (stream.aerial) {
+                    out.writeInt(layers);
+                    out.writeInt(frames.width);
+                    out.writeInt(frames.height);
+                }
                 while (!closed) {
                     // 暂停时只延长两次请求间的等待，读半包或写回受阻仍按 5 秒超时。
                     if (Os.poll(poll, PAUSE_MS) == 0 || closed) return;
                     int size = stream.readSample();
                     if (closed) return;
-                    submit(out, size);
+                    if (stream.aerial) {
+                        if (size == 0) break; // no guest frames outstanding, discard unrequested predictions
+                        aerial.submit(stream);
+                        long deadline = SystemClock.elapsedRealtime() + 2000;
+                        while (stream.awaitingLatest() && !closed && !outputEos) {
+                            receive(out, 20000);
+                            if (SystemClock.elapsedRealtime() >= deadline)
+                                throw new IOException("Timed out waiting for Aerial picture");
+                        }
+                        stream.checkReply(outputEos, true);
+                    } else submit(out, size);
                     if (size == 0) break;
                     out.writeInt(0); // no more frames in this reply
                 }
             } finally {
                 frames.close();
-                codec.release();
+                if (!stream.aerial) codec.release();
                 Log.i(TAG, name + " frames=" + delivered + " submitted=" + stream.submitted()
                         + " direct=" + frames.direct);
             }
@@ -437,6 +467,7 @@ final class VideoDecoderLink implements Closeable {
             int tag;
             try {
                 if (info.size == 0 || (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) return true;
+                if (stream.aerial && info.presentationTimeUs == 0) return true;
                 tag = stream.takeTag(info.presentationTimeUs);
                 try (Image image = codec.getOutputImage(index)) {
                     if (sendOrPack(out, tag, image)) {

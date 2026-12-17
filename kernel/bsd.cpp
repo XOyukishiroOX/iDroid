@@ -863,7 +863,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     if (!avc::is_service(g_exe_path) || (lflags & O_ACCMODE) != O_RDWR)
       return Sys::fail(d::EACCES_);
     // A reattached listener must understand the entire negotiated protocol.
-    unsigned required = codec;
+    unsigned required = avc::active.aerial ? avc::kAerial : codec;
     if (avc::active.mac) required |= avc::kSurfaces;
     return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0, required);
   }
