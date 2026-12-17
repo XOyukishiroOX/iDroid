@@ -101,8 +101,9 @@ bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept = fa
 // Makes the private anonymous memory [addr, addr + len) memory that can be mapped a second
 // time (share_at): its bytes go into a memory file, which takes their place at the same
 // addresses with protection `prot`. Threads that write there meanwhile wait (their write
-// faults are held: write_held), so no write is lost. False if the host refuses.
-bool make_shareable(uint64_t addr, uint64_t len, int prot);
+// faults are held: write_held), so no write is lost. The caller can lend a fresh,
+// zero-filled file of size len so a later memory entry can reuse the same pages.
+bool make_shareable(uint64_t addr, uint64_t len, int prot, int backing_fd = -1);
 // Maps the shared memory at [src, src + len) (one host mapping) again at dst, over what is
 // there: the same pages at both. False if src is not shared memory.
 bool share_at(uint64_t src, uint64_t len, uint64_t dst);

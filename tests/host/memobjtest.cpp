@@ -108,7 +108,7 @@ int port_deallocate(uint32_t name) {
 
 namespace vm {
 bool is_free(uint64_t, uint64_t) { return true; }
-bool make_shareable(uint64_t, uint64_t, int) { return false; }
+bool make_shareable(uint64_t, uint64_t, int, int) { return false; }
 int map_anon(uint64_t* addr, uint64_t len, uint64_t, uint32_t flags, int prot) {
   if (!addr || !*addr || (flags & 1)) return 3;
   void* r = mmap(reinterpret_cast<void*>(*addr), round_up(len), prot,

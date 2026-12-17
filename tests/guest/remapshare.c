@@ -72,6 +72,28 @@ int main(void) {
   bad |= a[11] != 0x44;
   if (bad) printf("the regions differ\n");
 
+  // Export part of the alias as a memory entry. A producer (launchservicesd)
+  // keeps writing through the original address after clients map the entry.
+  const size_t off = 64 * 1024;
+  memory_object_size_t len = 64 * 1024;
+  mach_port_t self = mach_task_self(), entry = MACH_PORT_NULL;
+  vm_address_t view = 0;
+  vm_prot_t rw = VM_PROT_READ | VM_PROT_WRITE;
+  kern_return_t kr = mach_make_memory_entry_64(self, &len, (vm_address_t)(b + off), rw, &entry, MACH_PORT_NULL);
+  if (!kr) kr = vm_map(self, &view, len, 0, VM_FLAGS_ANYWHERE, entry, 0, FALSE, rw, rw, VM_INHERIT_SHARE);
+  if (entry) mach_port_deallocate(self, entry);
+  if (kr) {
+    printf("export remapped pages: kr %d\n", kr);
+    bad = 1;
+  } else {
+    volatile uint8_t* client = (volatile uint8_t*)view;
+    a[off + 1] = 0x71;
+    bad |= client[1] != 0x71;
+    client[2] = 0x72;
+    bad |= a[off + 2] != 0x72 || c[off + 2] != 0x72;
+    vm_deallocate(self, view, len);
+  }
+
   // JavaScriptCore writes through an alias and executes from the original mapping,
   // including when the original view is RX and the alias is remapped RW (W^X).
   uint8_t* code = mmap(NULL, k, PROT_READ | PROT_WRITE | PROT_EXEC,

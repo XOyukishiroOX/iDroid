@@ -637,18 +637,21 @@ bool copy_populated_pages(int fd, uint64_t addr, uint64_t len) {
 
 }  // namespace
 
-bool make_shareable(uint64_t addr, uint64_t len, int prot) {
+bool make_shareable(uint64_t addr, uint64_t len, int prot, int backing_fd) {
   memobj::prepare_write(addr, len);
   memobj::forget_region(addr, len);
   note_ro_cache_write(addr, len);
   std::lock_guard<std::mutex> hold(g_share_lock);
   const ShareSource kind = classify_share_source(addr, len);
   if (kind == ShareSource::kAlreadyShared) return true;
-  int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-twice", 1 /*MFD_CLOEXEC*/));
-  if (fd < 0) return false;
-  if (ftruncate(fd, static_cast<off_t>(len)) != 0) {
-    close(fd);
-    return false;
+  int fd = backing_fd;
+  if (fd < 0) {
+    fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-twice", 1 /*MFD_CLOEXEC*/));
+    if (fd < 0) return false;
+    if (ftruncate(fd, static_cast<off_t>(len)) != 0) {
+      close(fd);
+      return false;
+    }
   }
   void* at = reinterpret_cast<void*>(addr);
   g_held_lo = addr;
@@ -667,7 +670,7 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   const bool ok = mmap(at, len, prot, MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED;
   if (!ok) mprotect(at, len, prot);
   memobj::bump_maps_gen();
-  close(fd);
+  if (backing_fd < 0) close(fd);
   g_released_ns = monotonic_ns();
   g_holding = 0;
   syscall(SYS_futex, &g_holding, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);

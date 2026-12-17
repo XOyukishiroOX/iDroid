@@ -1924,7 +1924,19 @@ bool share_range(uint64_t start, uint64_t len, uint64_t dst, const MapInfo* firs
     const uint64_t n = (mi.hi < start + len ? mi.hi : start + len) - p;
     if (!mi.shared) {
       const bool anonymous = mi.path[0] == 0 || mi.path[0] == '[';
-      if (!anonymous || (mi.prot & PROT_EXEC) || !vm::make_shareable(p, n, mi.prot)) return false;
+      if (!anonymous || (mi.prot & PROT_EXEC)) return false;
+      // A later mach_make_memory_entry_64 can export either alias. Give them
+      // exportable backing now: replacing just the exported mapping then would
+      // leave the original writer on different pages (launchservicesd's seeds
+      // would never reach WindowServer). Keep local sharing if out of entries.
+      int idx = 0;
+      int fd = new_backing(n, &idx, /*immutable=*/false);
+      bool ok = vm::make_shareable(p, n, mi.prot, fd);
+      if (fd >= 0) {
+        close(fd);
+        port_gone(idx);  // The mapping now keeps the backing alive.
+      }
+      if (!ok) return false;
     }
     if (!vm::share_at(p, n, dst + (p - start))) return false;
     p += n;
