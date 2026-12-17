@@ -9,7 +9,8 @@ import java.util.HashSet;
 
 /** VideoToolbox link framing. All lengths and tags are big-endian u32s. */
 final class AvcProtocol {
-    static final int AVC = 1, HEVC = 2, AERIAL = 4, VP9 = 8, AV1 = 16, SURFACES = 32;
+    // Bit 5 was the unfenced surface protocol. Never advertise it to an older guest.
+    static final int AVC = 1, HEVC = 2, AERIAL = 4, VP9 = 8, AV1 = 16, SURFACES = 64;
     // 首字节与旧版的固定回复 1 区分。工厂此时没有 SPS，不能先接管再判断位深。
     static int admission(boolean avc, boolean hevcMain, boolean hevcMain10P010) {
         return 0x80 | (avc ? AVC : 0) | (hevcMain && hevcMain10P010 ? HEVC : 0);
@@ -327,6 +328,19 @@ final class AvcProtocol {
 
     // 旧帧迟到时仍要等当前请求的帧，播放器可能在回调前不再送包。
     boolean awaitingLatest() { return pending.contains(submitted * 1000); }
+
+    // A Mac client can wait for its only outstanding picture before sending
+    // more input. Keep that reply open through transient TRY_AGAIN_LATERs.
+    // A codec reordering B frames may actually need more input, so the wait
+    // must end. Once the client has queued more pictures, allow pipelining
+    // up to the lead limit. A negative timeout ends this reply.
+    long hevcWaitUs(long elapsedMs, boolean tryAgain) {
+        int depth = pending.size();
+        long remaining = (depth == 1 ? 250 : 18) - elapsedMs;
+        if (depth == 0 || remaining <= 0) return -1;
+        if (depth > 1 && depth < 12) return tryAgain ? -1 : 0;
+        return Math.min(remaining, 10) * 1000;
+    }
 
     int takeTag(long pts) throws IOException {
         // B 帧可能改变输出顺序，按原时间戳找回 tag，禁止重复回传。

@@ -350,7 +350,7 @@ struct Video {
     int rc = 0;
     if (surfaces) {
       Ref surface = api.CVPixelBufferGetIOSurface(buffer);
-      int at = -1;
+      int transfer = -1;
       auto y = reinterpret_cast<uint64_t>(api.CVPixelBufferGetBaseAddressOfPlane(buffer, 0));
       auto uv = reinterpret_cast<uint64_t>(api.CVPixelBufferGetBaseAddressOfPlane(buffer, 1));
       if (surface && y && uv && api.CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) == rowBytes &&
@@ -358,11 +358,12 @@ struct Video {
           api.CVPixelBufferGetHeightOfPlane(buffer, 0) >= height &&
           api.CVPixelBufferGetHeightOfPlane(buffer, 1) >= height / 2) {
         VideoSurface range{y, uv, api.IOSurfaceGetID(surface), rowBytes * height};
-        at = api.ioctl(fd, kVideoSurface, &range, nullptr, nullptr, nullptr, nullptr, nullptr, &range);
+        transfer = api.ioctl(fd, kVideoSurface, &range, nullptr, nullptr, nullptr, nullptr, nullptr, &range);
       }
-      if (at >= 0) {
-        uint32_t written;
-        if (!put(at) || !put(uv - y) || !get(written) || written != 1) rc = kFailed;
+      if (transfer >= 0) {
+        // The ioctl owns the entire transfer, including cancellation. Only
+        // a failure before sending the mode byte can use the socket fallback.
+        if (transfer != 0 || cancelled()) rc = kFailed;
         if (api.CVPixelBufferUnlockBaseAddress(buffer, 0)) rc = kFailed;
         return rc;
       }
@@ -510,6 +511,32 @@ bool annexB(uint8_t* bytes, Size n, bool hevc, Picture& picture, unsigned& tempo
   return true;
 }
 
+// CoreMedia's per-sample NotSync flag defaults to false. Consult it only
+// at a packet-stream boundary, not on every frame. If a player supplies
+// no attachments after draining a one-frame preview, keep replaying its
+// saved reference so that an unmarked inter frame can follow it.
+bool packetSync(Ref sample, bool havePreview) {
+  auto attachments = symbol<Ref (*)(Ref, uint8_t)>("CMSampleBufferGetSampleAttachmentsArray");
+  if (!attachments) return false;
+  Ref array = attachments(sample, false);
+  if (!array) return !havePreview;
+  auto count = symbol<long (*)(Ref)>("CFArrayGetCount");
+  auto item = symbol<Ref (*)(Ref, long)>("CFArrayGetValueAtIndex");
+  auto get = symbol<Ref (*)(Ref, Ref)>("CFDictionaryGetValue");
+  auto cfFalse = symbol<Ref*>("kCFBooleanFalse");
+  if (!count || !item || !get || !cfFalse || !*cfFalse || count(array) != 1) return false;
+  Ref dict = item(array, 0);
+  if (!dict) return false;
+  for (auto name : {"kCMSampleAttachmentKey_NotSync", "kCMSampleAttachmentKey_PartialSync",
+                    "kCMSampleAttachmentKey_DependsOnOthers"}) {
+    auto key = symbol<Ref*>(name);
+    if (!key || !*key) return false;
+    Ref value = get(dict, *key);
+    if (value && value != *cfFalse) return false;
+  }
+  return true;
+}
+
 int decode(Ref obj, Ref frame, Ref sample, unsigned flags, unsigned* info) {
   Video& v = *video(obj);
   if (info) *info = 0;
@@ -535,7 +562,8 @@ int decode(Ref obj, Ref frame, Ref sample, unsigned flags, unsigned* info) {
 
   // AVPlayer drains the initial preview before continuing the same session.
   // Re-prime the new codec without emitting the preview twice.
-  bool access = picture == Picture::Idr || picture == Picture::Cra || (packet_codec(v.codec) && !v.submitted);
+  bool access = picture == Picture::Idr || picture == Picture::Cra;
+  if (packet_codec(v.codec) && (!v.submitted || v.fd < 0)) access = packetSync(sample, v.prime != nullptr);
   if (v.fd < 0) {
     if (!access && !v.prime) return v.fail(kFailed);
     if (!v.reconnect() || !v.configure()) return v.fail(kFailed);

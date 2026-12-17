@@ -225,7 +225,7 @@ survive losing its Android codec.
   original factory in charge. A configuration or decoding failure after that
   point is returned to VideoToolbox. There is no seamless mid-stream fallback.
 * The listener accepts one same-UID client on iOS and up to two on macOS.
-  It sends one byte, `0x80` plus capability bits 0–5 for AVC, HEVC, Aerial,
+  It sends one byte, `0x80` plus capability bits 0–4 and 6 for AVC, HEVC, Aerial,
   VP9, AV1 and the surface protocol respectively. The kernel checks the
   requested capabilities before returning a descriptor. The legacy reply
   of `1`, an unknown version or a missing bit leaves the guest decoder in charge.
@@ -242,15 +242,18 @@ survive losing its Android codec.
   tagged pictures and a zero terminator. Tags tie reordered output to the
   correct guest frame tokens.
 * The high bit of the magic requests a per-picture choice after each tag.
-  Mode 0 streams pixels over the socket. Mode 1 passes the surface RAM
-  descriptor with SCM_RIGHTS plus a byte offset and the relative UV offset.
-  The kernel validates the locked IOSurface and the listener checks the
-  descriptor and range. The guest waits for acknowledgement before unlocking.
+  Mode 0 streams pixels over the socket. Mode 1 passes a pipe read end
+  and the surface RAM descriptor with SCM_RIGHTS, then the start and UV
+  offsets. After validating the range, the listener claims the pipe's
+  single byte before writing. It closes the read end after copying both
+  planes and acknowledges over the socket. On timeout or cancellation the
+  kernel either reclaims the byte or waits for the writer's read end to
+  close before returning the locked buffer to the guest.
   Mode 2 discards a decoded reference that needs no output buffer.
 * Fixed, even dimensions, 4:2:0, one set of parameters and four-byte NAL
   lengths for AVC/HEVC. Eight-bit output uses the guest's 420v pool,
   ten-bit output uses x420. The link supports an initial preview drain
-  and a fresh IDR or HEVC CRA after a seek. When restarting on a CRA, the
+  and a fresh IDR, HEVC CRA or VP9/AV1 sync sample after a seek. When restarting on a CRA, the
   decoder skips RASL pictures that may need earlier references. During
   continuous playback it preserves those pictures. The link does not retain
   an arbitrary GOP across drains. A pause over five minutes can end the

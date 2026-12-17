@@ -6,7 +6,8 @@
 #include <string_view>
 
 namespace idroid::avc {
-inline constexpr unsigned kAvc = 1, kHevc = 2, kAerial = 4, kVp9 = 8, kAv1 = 16, kSurfaces = 32;
+// Bit 5 was the unfenced surface protocol. Reject it on mixed-version boots.
+inline constexpr unsigned kAvc = 1, kHevc = 2, kAerial = 4, kVp9 = 8, kAv1 = 16, kSurfaces = 64;
 inline constexpr unsigned kVideo = kAvc | kHevc | kVp9 | kAv1;
 // Reject the old unqualified acknowledgement (1) on a mixed-version reattach.
 constexpr bool admitted(uint8_t reply, unsigned codec) {

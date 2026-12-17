@@ -23,6 +23,7 @@ final class VideoFrames implements Closeable {
     private final DataInputStream input;
     private final AvcProtocol stream;
     private final int luma;
+    private final byte[] claim = new byte[1];
     private ByteBuffer mapped, packed, reduced;
     private long device, inode;
     long direct;
@@ -125,12 +126,16 @@ final class VideoFrames implements Closeable {
             long start = 0;
             int offset = luma;
             if (mode != 0) {
-                if (mode != 1 || fds == null || fds.length != 1)
-                    throw new IOException("Missing surface descriptor");
-                memory = fds[0];
+                if (mode != 1 || fds == null || fds.length != 2 || !OsConstants.S_ISFIFO(Os.fstat(fds[0]).st_mode))
+                    throw new IOException("Missing surface fence or memory");
+                memory = fds[1];
                 start = input.readInt();
                 offset = input.readInt();
                 check(memory, start, offset);
+                // The kernel can reclaim the token before the first write.
+                // Once claimed, hold the read end until all writes stop.
+                if (Os.read(fds[0], claim, 0, 1) != 1 || claim[0] != 1)
+                    throw new IOException("Cancelled surface write");
             }
             if (width != stream.width) {
                 if (memory != null && mapped != null && offset == luma) {
@@ -154,12 +159,12 @@ final class VideoFrames implements Closeable {
                     plane(memory, cr, start + offset + length);
                 }
             }
-            if (memory != null) {
-                out.writeInt(1);
-                direct++;
-            }
         } finally {
             if (fds != null) for (FileDescriptor fd : fds) Os.close(fd);
+        }
+        if (mode == 1) {
+            out.writeInt(1);
+            direct++;
         }
     }
 }
