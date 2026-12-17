@@ -401,19 +401,27 @@ final class VideoDecoderLink implements Closeable {
             // MediaCodec may allocate its output buffers at the first IDR.
             // In decode order there is no later input to wake a slow first-picture reader.
             // 息屏调度曾让按解码顺序输出的 AVC 超过 250 ms。上限留在客体 4 秒超时之内。
-            // macOS feeds HEVC in decode order with B frames. Let the next
-            // compressed picture reach the codec while the previous one is
-            // decoding. Bound the lead and always drain the entire EOS reply.
             boolean pipeline = mac && stream.hevc && !decodeOrder && !eos;
-            boolean ahead = pipeline && stream.submitted() - delivered < 12;
-            long waitMs = decodeOrder ? 1000 : ahead ? 0 : stream.submitted() == 1 ? 250 : 18;
-            deadline = SystemClock.elapsedRealtime() + (eos ? 3000 : waitMs);
+            long waitMs = decodeOrder ? 1000 : stream.submitted() == 1 ? 250 : 18;
+            long start = SystemClock.elapsedRealtime();
+            deadline = start + (eos ? 3000 : waitMs);
             long before = delivered;
+            boolean tryAgain = false;
             while (!closed && !outputEos) {
-                long left = deadline - SystemClock.elapsedRealtime();
-                if ((left <= 0 && !ahead) || (pipeline && delivered != before)) break;
+                long now = SystemClock.elapsedRealtime();
+                if (pipeline) {
+                    if (delivered != before) break;
+                    long waitUs = stream.hevcWaitUs(now - start, tryAgain);
+                    if (waitUs < 0) break;
+                    tryAgain = !receive(out, waitUs);
+                    // Avoid spinning on components returning before their timeout.
+                    if (tryAgain && waitUs > 0 && SystemClock.elapsedRealtime() == now) SystemClock.sleep(1);
+                    continue;
+                }
+                long left = deadline - now;
+                if (left <= 0) break;
                 boolean waiting = decodeOrder ? stream.awaitingLatest() : delivered == before;
-                long waitUs = eos ? 10000 : waiting && left > 0 ? left * 1000 : 0;
+                long waitUs = eos ? 10000 : waiting ? left * 1000 : 0;
                 if (!receive(out, waitUs) && !eos && !(decodeOrder && waiting)) break;
             }
             if (closed) throw new IOException("Video link closed");

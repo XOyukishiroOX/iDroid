@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "avc.h"
+#include "video_surface.h"
 #include "bsd_aio.h"
 #include "bsd_lock.h"
 #include "bsd_fd.h"
@@ -230,22 +231,9 @@ Sys send_video_surface(int fd, uint64_t arg) {
   if (!iosurface::ram_pixels(frame.id, frame.y, bytes, &at) ||
       !gpu::surface_ram(&ram, &capacity) || at > capacity || bytes > capacity - at || at > INT32_MAX)
     return Sys::fail(d::EINVAL_);
-  // One control byte with the descriptor. The pixel offset follows.
-  uint8_t direct = 1;
-  iovec io{&direct, 1};
-  alignas(cmsghdr) char data[CMSG_SPACE(sizeof ram)]{};
-  msghdr message{};
-  message.msg_iov = &io;
-  message.msg_iovlen = 1;
-  message.msg_control = data;
-  message.msg_controllen = sizeof data;
-  cmsghdr* hdr = CMSG_FIRSTHDR(&message);
-  hdr->cmsg_level = SOL_SOCKET;
-  hdr->cmsg_type = SCM_RIGHTS;
-  hdr->cmsg_len = CMSG_LEN(sizeof ram);
-  memcpy(CMSG_DATA(hdr), &ram, sizeof ram);
-  if (sendmsg(fd, &message, MSG_NOSIGNAL) != 1) return Sys::fail(d::EIO_);
-  return Sys::ok(at);
+  auto result = avc::write_surface(fd, ram, static_cast<uint32_t>(at), static_cast<uint32_t>(frame.uv - frame.y));
+  if (result == avc::Transfer::Fallback) return Sys::fail(d::EIO_);
+  return Sys::ok(result == avc::Transfer::Complete ? 0 : 1);
 }
 
 Sys open_bridge(int flags, const char* name, uint8_t stream, unsigned decoder = 0) {

@@ -104,6 +104,47 @@ public final class AvcProtocolTest {
         reject("short HEVC NAL", IOException.class, () -> open(hevc(SPS8).putInt(5).putInt(1).put(IDR)).readSample());
     }
 
+    private static void hevcReplies() throws IOException {
+        byte[] idr = hex("000000012601ab");
+        ByteBuffer requests = hevc(SPS8);
+        for (int tag = 1; tag <= 14; tag++) sample(requests, tag, idr);
+        AvcProtocol stream = open(requests.putInt(0));
+
+        // A one-at-a-time client. The codec reports TRY_AGAIN_LATER several
+        // times before a picture becomes available, without another request.
+        for (int tag = 1; tag <= 2; tag++) {
+            submit(stream, tag, idr);
+            long readyMs = tag == 1 ? 43 : 24;
+            long now = 0;
+            while (now < readyMs) {
+                long waitUs = stream.hevcWaitUs(now, now != 0);
+                if (waitUs < 1000) throw new AssertionError("premature empty HEVC reply");
+                now += waitUs / 1000;
+            }
+            if (stream.takeTag(tag * 1000L) != tag || stream.hevcWaitUs(now, false) >= 0)
+                throw new AssertionError("completed HEVC picture");
+            stream.checkReply(false, false);
+        }
+
+        // Reordered stream. The first picture needs more input. Permit the
+        // next request after the deadline, then fill the pipeline without
+        // a per-sample wait until it reaches the lead limit.
+        submit(stream, 3, idr);
+        if (stream.hevcWaitUs(250, true) >= 0) throw new AssertionError("unbounded HEVC wait");
+        for (int tag = 4; tag <= 13; tag++) {
+            submit(stream, tag, idr);
+            if (stream.hevcWaitUs(0, false) != 0 || stream.hevcWaitUs(0, true) >= 0)
+                throw new AssertionError("HEVC pipeline stalled");
+        }
+        submit(stream, 14, idr);
+        if (stream.hevcWaitUs(0, false) <= 0 || stream.hevcWaitUs(18, true) >= 0)
+            throw new AssertionError("HEVC lead limit");
+        if (stream.takeTag(4000) != 4 || stream.readSample() != 0) throw new AssertionError("HEVC drain");
+        reject("missing HEVC pictures", IOException.class, () -> stream.checkReply(true, false));
+        for (int tag = 3; tag <= 14; tag++) if (tag != 4) stream.takeTag(tag * 1000L);
+        stream.checkReply(true, false);
+    }
+
     private static void p010() throws IOException {
         AvcProtocol stream = open(hevc(SPS10));
         if (!stream.hevc || !stream.tenBit) throw new AssertionError("HEVC Main 10");
@@ -211,6 +252,7 @@ public final class AvcProtocolTest {
                 throw new AssertionError("decoder admission " + i);
         videoRange();
         hevc();
+        hevcReplies();
         packets();
         p010();
         croppedP010();
