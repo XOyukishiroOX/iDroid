@@ -439,13 +439,16 @@ if [ "$TARGET" = local ] && [ ! -x build/host/systemeventtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/systemeventtest.cpp -o build/host/systemeventtest
 fi
-for t in avcseektest videosurfacetest; do
-  if [ "$TARGET" = local ] && [ ! -x "build/host/$t" ]; then
-    "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
-      -ffunction-sections -fdata-sections -Wl,--gc-sections \
-      "tests/host/$t.cpp" -o "build/host/$t"
-  fi
-done
+if [ "$TARGET" = local ] && [ ! -x build/host/avcseektest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/avcseektest.cpp -o build/host/avcseektest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/videosurfacetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/videosurfacetest.cpp kernel/bsd.cpp kernel/log.cpp -o build/host/videosurfacetest
+fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
   WQOBJ="$OBJ/workq"
