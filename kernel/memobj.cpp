@@ -1953,14 +1953,39 @@ bool share_range(uint64_t start, uint64_t len, uint64_t dst, const MapInfo* firs
   return true;
 }
 
+// Capture the source before a fixed overwrite can unmap any of it. Install
+// the completed mapping in one move, including its final protection.
+int stage_remap(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags,
+                uint64_t start, bool copy, const MapInfo& mi) {
+  void* tmp = mmap(nullptr, len, copy ? PROT_READ | PROT_WRITE : PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (tmp == MAP_FAILED) return kKernResourceShortage;
+  int kr = 0;
+  if (copy) {
+    kr = stage_source(tmp, start, len);
+    if (!kr && (mi.prot & PROT_EXEC))
+      __builtin___clear_cache(static_cast<char*>(tmp), static_cast<char*>(tmp) + len);
+    if (!kr && mprotect(tmp, len, mi.prot) != 0) kr = kKernProtectionFailure;
+  } else {
+    // Keep an alias for a shared overwrite. mremap moves one VMA at a time.
+    if (start + len > mi.hi || !share_range(start, len, reinterpret_cast<uint64_t>(tmp), &mi))
+      kr = kKernInvalidAddress;
+  }
+  if (!kr) kr = vm::map_staged(addr, len, mask, flags, mi.prot, tmp);
+  if (kr) munmap(tmp, len);
+  else if (mi.prot & PROT_EXEC)
+    __builtin___clear_cache(reinterpret_cast<char*>(*addr), reinterpret_cast<char*>(*addr + len));
+  return kr;
+}
+
 }  // namespace
 
 int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src, bool copy,
           int* cur, int* max) {
+  if (!size || !vm::range_in_guest(src, size)) return kKernInvalidAddress;
   uint64_t off_in_page = src & (vm::kPage - 1);
   uint64_t start = vm::round_down(src);
   uint64_t len = vm::round_up(size + off_in_page);
-  if (!vm::range_in_guest(start, len)) return 1;
   // Unprotect CoW src before shared remap so share_range sees the real private/shared state,
   // and preserve logical guest protection for both copy and shared paths.
   if (!copy) prepare_write(start, len);
@@ -1968,17 +1993,27 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   if (!map_info(start, &mi)) return 1;
   mi.prot = logical_prot(start, mi.prot);
   uint64_t addr = *addr_io;
+  const bool whole = start + len <= mi.hi;
+  const bool overlap = !(flags & 1) && (flags & 0x4000) && addr < start + len && start < addr + len;
+  // MAP_PRIVATE can still observe shared writes on clean pages. Only reuse
+  // a file for copies of read-only private mappings (e.g. shared cache code).
+  const bool reuse_file = whole && !mi.shared && mi.path[0] == '/' &&
+                          (mi.prot & PROT_READ) && !(mi.prot & PROT_WRITE);
+  if (overlap || (copy && !reuse_file)) {
+    int kr = stage_remap(&addr, len, mask, flags, start, copy, mi);
+    if (kr) return kr;
+    *addr_io = addr + off_in_page;
+    *cur = mi.prot;
+    *max = 7;
+    return 0;
+  }
   int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
   if (kr) return kr;
-  bool whole = start + len <= mi.hi;
   bool done = false;
   const bool shared = !copy && share_range(start, len, addr, &mi);
   if (shared) {
     done = true;
-  } else if (whole && mi.path[0] == '/' && !(copy && mi.shared)) {
-    // A clean MAP_PRIVATE page can still see writes through a shared alias.
-    // Copies of shared mappings need the anonymous snapshot below, even if
-    // this particular alias is read-only.
+  } else if (whole && mi.path[0] == '/') {
     int fd = open(mi.path, (mi.prot & PROT_WRITE) && mi.shared ? O_RDWR | O_CLOEXEC : O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
       int mf = (mi.shared ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED;
@@ -2146,10 +2181,10 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
 
 int remap_remote(int target_task, uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags,
                  uint64_t src, bool copy, int* cur, int* max) {
+  if (!size || !vm::range_in_guest(src, size)) return kKernInvalidAddress;
   uint64_t off_in_page = src & (vm::kPage - 1);
   uint64_t start = vm::round_down(src);
   uint64_t len = vm::round_up(size + off_in_page);
-  if (!vm::range_in_guest(start, len)) return 1;
   if (!copy) prepare_write(start, len);
   MapInfo mi;
   if (!map_info(start, &mi)) return 1;

@@ -116,6 +116,44 @@ int main(void) {
     vm_deallocate(self, snapshot, len);
   }
 
+  // An unreadable source must never produce a successful, zero-filled copy.
+  // A failed copy must leave the fixed destination alone.
+  snapshot = (vm_address_t)(b + k);
+  b[k] = 0x49;
+  if (mprotect(b + off, len, PROT_NONE)) { printf("FAILED\n"); return 0; }
+  kr = vm_remap(self, &snapshot, len, 0, VM_FLAGS_OVERWRITE, self, (vm_address_t)(b + off),
+                TRUE, &cur, &max, VM_INHERIT_COPY);
+  if (mprotect(b + off, len, PROT_READ | PROT_WRITE)) { printf("FAILED\n"); return 0; }
+  if (kr == KERN_PROTECTION_FAILURE) {
+    bad |= b[k] != 0x49;
+  } else if (kr || mprotect((void*)snapshot, len, PROT_READ) || *(volatile uint8_t*)snapshot != 0xA5) {
+    printf("protected remap lost the source bytes: kr %d\n", kr);
+    bad = 1;
+  }
+
+  // Overwriting the source itself must capture the old data before detaching
+  // the destination from the other aliases.
+  snapshot = (vm_address_t)(b + off);
+  kr = vm_remap(self, &snapshot, len, 0, VM_FLAGS_OVERWRITE, self, snapshot,
+                TRUE, &cur, &max, VM_INHERIT_COPY);
+  a[off] = 0x3C;
+  if (kr || snapshot != (vm_address_t)(b + off) || b[off] != 0xA5 || c[off] != 0x3C) {
+    printf("in-place remap lost data or kept sharing: kr %d\n", kr);
+    bad = 1;
+  }
+
+  // Shift two blocks by one: the overlapping block must be read before
+  // either destination block replaces it.
+  snapshot = (vm_address_t)(c + off);
+  a[0] = 0x27;
+  kr = vm_remap(self, &snapshot, 2 * off, 0, VM_FLAGS_OVERWRITE, self, (vm_address_t)c,
+                TRUE, &cur, &max, VM_INHERIT_COPY);
+  a[off] = 0x41;
+  if (kr || c[off] != 0x27 || c[2 * off] != 0x3C) {
+    printf("partially overlapping remap lost data: kr %d\n", kr);
+    bad = 1;
+  }
+
   // JavaScriptCore writes through an alias and executes from the original mapping,
   // including when the original view is RX and the alias is remapped RW (W^X).
   uint8_t* code = mmap(NULL, k, PROT_READ | PROT_WRITE | PROT_EXEC,

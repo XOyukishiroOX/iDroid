@@ -371,7 +371,8 @@ bool is_heap_tag(uint32_t tag) {
   }
 }
 
-int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, int prot) {
+static int map_region(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, int prot,
+                      void* staged) {
   if (size == 0 || size > UINT64_MAX - (kPage - 1)) return 4;  // KERN_INVALID_ARGUMENT
   uint64_t len = round_up(size);
   if (!len) return 4;
@@ -406,16 +407,27 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
   memobj::on_unmap(addr, len);
   int lflags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
   if (len >= (256ull << 20)) lflags |= MAP_NORESERVE;
-  if (mmap(reinterpret_cast<void*>(addr), len, prot, lflags, -1, 0) == MAP_FAILED) {
+  void* at = reinterpret_cast<void*>(addr);
+  void* mapped = staged ? mremap(staged, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, at)
+                        : mmap(at, len, prot, lflags, -1, 0);
+  if (mapped == MAP_FAILED) {
     if (flags & 1) mark(addr, len, false);
     return 3;
   }
   mark(addr, len, true);
   memobj::bump_maps_gen();
   *addr_io = addr;
-  ILOG(kVm, "vm_map anon %#llx+%#llx flags %#x prot %d", (unsigned long long)addr,
+  ILOG(kVm, "vm_map %s %#llx+%#llx flags %#x prot %d", staged ? "staged" : "anon", (unsigned long long)addr,
        (unsigned long long)len, flags, prot);
   return 0;
+}
+
+int map_anon(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, int prot) {
+  return map_region(addr, size, mask, flags, prot, nullptr);
+}
+
+int map_staged(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags, int prot, void* staged) {
+  return map_region(addr, len, mask, flags, prot, staged);
 }
 
 namespace {

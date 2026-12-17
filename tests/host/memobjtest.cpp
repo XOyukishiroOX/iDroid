@@ -109,6 +109,13 @@ int port_deallocate(uint32_t name) {
 namespace vm {
 bool is_free(uint64_t, uint64_t) { return true; }
 bool make_shareable(uint64_t, uint64_t, int, int) { return false; }
+int map_staged(uint64_t* addr, uint64_t len, uint64_t, uint32_t flags, int, void* staged) {
+  if (!addr || !*addr || (flags & 1)) return 3;
+  if (mremap(staged, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, reinterpret_cast<void*>(*addr)) == MAP_FAILED)
+    return 3;
+  memobj::bump_maps_gen();
+  return 0;
+}
 int map_anon(uint64_t* addr, uint64_t len, uint64_t, uint32_t flags, int prot) {
   if (!addr || !*addr || (flags & 1)) return 3;
   void* r = mmap(reinterpret_cast<void*>(*addr), round_up(len), prot,
@@ -1081,6 +1088,10 @@ int main() {
 
     check(rkr == 0 && out_dst == rdst && cur_p == PROT_READ && rs.ok,
           "region snapshot: concurrent reader sees final protection after copied remap");
+    check(memobj::remap(&out_dst, UINT64_MAX, 0, 0, rsrc + 2, true, &cur_p, &max_p) != 0,
+          "remap rejects size plus source page offset overflow");
+    check(memobj::remap_remote(1, &out_dst, UINT64_MAX, 0, 0, rsrc + 2, true, &cur_p, &max_p) != 0,
+          "remote remap rejects size plus source page offset overflow");
     vm::release(rdst, vm::kPage);
     vm::release(rsrc, vm::kPage);
   }
