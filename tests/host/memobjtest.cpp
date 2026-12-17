@@ -677,6 +677,27 @@ int main() {
     p_rem[192] = 0x9B;
     check(p_peer[192] == 0x9B, "sub-range: remote map write visible in peer");
 
+    // The mapping is realized lazily, but the copy belongs to the instant
+    // the request was made, including the sub-entry's offset.
+    uint64_t remote_copy = 0;
+    if (memobj::map_entry_remote(1, sub_eid, &remote_copy, vm::kPage, 0, 0, 0, true, PROT_READ))
+      fatal("map remote sub-range copy failed");
+    p_peer[192] = 0x23;
+    auto* snapshot = reinterpret_cast<volatile uint8_t*>(remote_copy);
+    check(snapshot[192] == 0x9B, "remote copy excludes writes before first access");
+    p_peer[192] = 0x41;
+    check(snapshot[192] == 0x9B && p_rem[192] == 0x41, "remote copy stays isolated from shared writes");
+    unmap_backing(remote_copy, vm::kPage);
+
+    int cur = 0, max = 0;
+    if (mprotect(reinterpret_cast<void*>(ring1_va), vm::kPage, PROT_NONE)) fatal("protect view failed");
+    memobj::on_protect(ring1_va, vm::kPage, PROT_NONE);
+    check(memobj::remap_remote(1, &remote_copy, vm::kPage, 0, 0, ring1_va, true, &cur, &max) != 0,
+          "remote remap refuses to copy unreadable bytes as zeros");
+    if (mprotect(reinterpret_cast<void*>(ring1_va), vm::kPage, PROT_READ | PROT_WRITE))
+      fatal("restore view failed");
+    memobj::on_protect(ring1_va, vm::kPage, PROT_READ | PROT_WRITE);
+
     // Bounds enforcement on sub-range views: oversized mappings, out-of-range offsets,
     // overflow offsets, and oversized child views must be rejected so neighboring pages
     // (such as page 3 beyond the 1-page view at page 2) cannot be mapped or modified.

@@ -81,6 +81,20 @@ int main(void) {
   vm_prot_t rw = VM_PROT_READ | VM_PROT_WRITE;
   kern_return_t kr = mach_make_memory_entry_64(self, &len, (vm_address_t)(b + off), rw, &entry, MACH_PORT_NULL);
   if (!kr) kr = vm_map(self, &view, len, 0, VM_FLAGS_ANYWHERE, entry, 0, FALSE, rw, rw, VM_INHERIT_SHARE);
+  if (!kr) {
+    vm_address_t private_view = 0;
+    a[off] = 0x19;
+    if (vm_map(self, &private_view, len, 0, VM_FLAGS_ANYWHERE, entry, 0, TRUE, rw, rw, VM_INHERIT_COPY)) {
+      bad = 1;
+    } else {
+      a[off] = 0x23;
+      if (*(volatile uint8_t*)private_view != 0x19) {
+        printf("private entry mapping followed a shared write\n");
+        bad = 1;
+      }
+      vm_deallocate(self, private_view, len);
+    }
+  }
   if (entry) mach_port_deallocate(self, entry);
   if (kr) {
     printf("export remapped pages: kr %d\n", kr);

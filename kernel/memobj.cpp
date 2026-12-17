@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -70,7 +71,6 @@ struct RemoteMap {
   std::atomic<uint64_t> addr;
   std::atomic<uint64_t> end;  // exclusive upper bound (addr + len); trim updates only one endpoint
   uint64_t offset;
-  bool copy;
   bool immutable;
 };
 
@@ -427,24 +427,23 @@ void reclaim_dead_remote() {
   }
 }
 
-// Private/immutable fallback when Android SELinux denies PROT_EXEC on an app_data_file
-// backing file (/.ikernel-shm/mem-*). Restricted strictly to private (copy or immutable)
-// mappings so mutable shared mappings never silently lose alias coherence.
-bool map_private_exec_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offset, int prot) {
+// Snapshot mutable entries, and handle immutable executable mappings when
+// Android SELinux denies PROT_EXEC on the backing file.
+bool map_private_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offset, int prot) {
   void* staging = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (staging == MAP_FAILED) return false;
   for (uint64_t done = 0; done < len;) {
     ssize_t got = pread(fd, static_cast<uint8_t*>(staging) + done, len - done,
                         static_cast<off_t>(offset + done));
-    if (got == 0) break;
-    if (got < 0) {
-      if (errno == EINTR) continue;
+    if (got <= 0) {
+      if (got < 0 && errno == EINTR) continue;
       munmap(staging, len);
       return false;
     }
     done += static_cast<uint64_t>(got);
   }
-  __builtin___clear_cache(static_cast<char*>(staging), static_cast<char*>(staging) + len);
+  if (prot & PROT_EXEC)
+    __builtin___clear_cache(static_cast<char*>(staging), static_cast<char*>(staging) + len);
   if (mprotect(staging, len, prot) != 0) {
     munmap(staging, len);
     return false;
@@ -460,25 +459,18 @@ bool map_private_exec_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offs
     remove_overlap_locked(addr, addr + len);
   }
   bump_maps_gen();
-  __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+  if (prot & PROT_EXEC)
+    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
   return true;
 }
 
 bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offset, int prot,
-                        bool copy, bool imm) {
-  const bool use_private = copy || imm;
+                        bool use_private) {
   char p[path::kMax + 64];
   file_of(eid, p, sizeof p);
   int fd = open(p, use_private ? (O_RDONLY | O_CLOEXEC) : (O_RDWR | O_CLOEXEC));
   if (fd < 0 && !use_private) fd = open(p, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
-  if (copy && !imm && (prot & PROT_EXEC)) {
-    bool ok = map_private_exec_from_fd(fd, addr, len, offset, prot);
-    close(fd);
-    if (!ok) return false;
-    vm::mark(addr, len, true);
-    return true;
-  }
   void* r = mmap(reinterpret_cast<void*>(addr), len, prot,
                  (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd,
                  static_cast<off_t>(offset));
@@ -491,7 +483,7 @@ bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offse
     return true;
   }
   if (use_private && (prot & PROT_EXEC) && errno == EACCES) {
-    bool ok = map_private_exec_from_fd(fd, addr, len, offset, prot);
+    bool ok = map_private_from_fd(fd, addr, len, offset, prot);
     close(fd);
     if (!ok) return false;
     vm::mark(addr, len, true);
@@ -504,7 +496,7 @@ bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offse
 // Publishes a new pending slot for the right surviving half of a split remote mapping, retaining
 // +1 reference on eid under g->lock (caller holds state == 2 on the original slot so eid is live).
 bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t addr, uint64_t len,
-                          uint64_t offset, bool copy, bool imm) {
+                          uint64_t offset, bool imm) {
   for (int pass = 0; pass < 2; ++pass) {
     if (pass == 1) reclaim_dead_remote();
     shm::Hold h(g->lock);
@@ -523,7 +515,6 @@ bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t a
       nrm.addr.store(addr, std::memory_order_relaxed);
       nrm.end.store(addr + len, std::memory_order_relaxed);
       nrm.offset = offset;
-      nrm.copy = copy;
       nrm.immutable = imm;
       nrm.state.store(1, std::memory_order_release);
       return true;
@@ -568,6 +559,32 @@ int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger
   }
   *index = idx;
   return fd;
+}
+
+// The target realizes remote mappings on first access, possibly long after
+// the source changed. Pin the bytes now, before publishing a pending copy.
+int snapshot_entry(int file_id, uint64_t offset, uint64_t len) {
+  int src = fd_for(file_id, /*rdonly=*/true);
+  if (src < 0) return -1;
+  int idx = -1;
+  int dst = new_backing(len, &idx, /*immutable=*/true);
+  if (dst >= 0) {
+    off_t pos = static_cast<off_t>(offset);
+    while (len) {
+      ssize_t n = sendfile(dst, src, &pos, len);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      len -= static_cast<uint64_t>(n);
+    }
+    close(dst);
+    if (len) {
+      shm::Hold h(g->lock);
+      free_entry(idx);
+      idx = -1;
+    }
+  }
+  close(src);
+  return idx;
 }
 
 // Copy readable spans in bulk. The caller decides which faults leave zero-filled pages: the
@@ -1240,7 +1257,6 @@ void on_unmap(uint64_t addr, uint64_t len) {
       int32_t eid = rm.entry_id;
       uint64_t offset = rm.offset;
       int32_t prot = rm.prot;
-      bool copy = rm.copy;
       bool imm = rm.immutable;
       if (u0 <= m0 && u1 >= m1) {
         // Unmap covers the entire pending range.
@@ -1259,11 +1275,11 @@ void on_unmap(uint64_t addr, uint64_t len) {
         // Interior hole: split into [m0, u0) and [u1, m1) preserving both backing offsets.
         // If the pending table is full, realize [m0, m1) now so the caller's subsequent
         // PROT_NONE/MAP_FIXED overwrite leaves both surviving halves mapped at exact offsets.
-        if (publish_split_remote(self_task, eid, prot, u1, m1 - u1, offset + (u1 - m0), copy, imm)) {
+        if (publish_split_remote(self_task, eid, prot, u1, m1 - u1, offset + (u1 - m0), imm)) {
           rm.end.store(u0, std::memory_order_relaxed);
           rm.state.store(1, std::memory_order_release);
         } else {
-          if (realize_remote_map(eid, m0, m1 - m0, offset, prot, copy, imm))
+          if (realize_remote_map(eid, m0, m1 - m0, offset, prot, imm))
             record_completed_mapping(m0, m1, PROT_READ);
           rm.state.store(0, std::memory_order_release);
           port_gone(static_cast<uint64_t>(eid));
@@ -1724,8 +1740,17 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       port_gone(static_cast<uint64_t>(idx));
       return 6;
     }
-    safe_copy_from_guest(tmp, addr, len, idx);
+    int kr = 0;
+    if (want_copy) kr = stage_source(tmp, addr, len);
+    else safe_copy_from_guest(tmp, addr, len, idx);
     munmap(tmp, len);
+    if (kr) {
+      if (guarded) abort_cow_guard(addr, len);
+      close(fd);
+      shm::Hold h(g->lock);
+      free_entry(idx);
+      return kr;
+    }
 
     if (want_copy) {
       if (guarded) commit_cow_guard(addr, len, idx, fd, orig_prot);
@@ -1822,25 +1847,20 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   const bool need_grow = e.backing == 0 && file_off + len > backing_size;
   int fd = fd_for(file_id, /*rdonly=*/use_private && !need_grow);
   if (fd < 0) return 4;
-  // The mapping may reach past the object's end (rounded sizes, offsets into it): grow
-  // the file so those pages read as zeros instead of raising SIGBUS.
-  if (need_grow) {
-    struct stat st;
-    if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < file_off + len)
-      (void)ftruncate(fd, static_cast<off_t>(file_off + len));
+  // Extend without shrinking a concurrent larger mapping. Never publish
+  // pages beyond EOF if the filesystem cannot provide the extra space.
+  if (need_grow && fallocate(fd, 0, static_cast<off_t>(file_off), static_cast<off_t>(len)) != 0) {
+    close(fd);
+    return kKernResourceShortage;
   }
   uint64_t addr = *addr_io;
   // Reserve the range like an anonymous allocation, then put the object there.
   int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
   if (kr) { close(fd); return kr; }
   int prot = cur_prot ? cur_prot : PROT_READ;
-  // A copy=true mapping of a mutable (!e.immutable) entry must not share page-cache pages
-  // with MAP_SHARED writers (Linux MAP_PRIVATE on a file observes MAP_SHARED writes to
-  // clean RX pages); materialize copy=true executable snapshots into anonymous pages up front,
-  // and also fall back to anonymous pages when SELinux refuses MAP_PRIVATE PROT_EXEC on
-  // immutable app_data_file entries with EACCES.
-  if (copy && !e.immutable && (prot & PROT_EXEC)) {
-    bool ok = map_private_exec_from_fd(fd, addr, len, file_off, prot);
+  // Clean MAP_PRIVATE pages would still follow writes through shared aliases.
+  if (copy && !e.immutable) {
+    bool ok = map_private_from_fd(fd, addr, len, file_off, prot);
     close(fd);
     if (!ok) {
       vm::release(addr, len);
@@ -1879,7 +1899,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   }
   if (r == MAP_FAILED) {
     if (use_private && (prot & PROT_EXEC) && err == EACCES) {
-      bool ok = map_private_exec_from_fd(fd, addr, len, file_off, prot);
+      bool ok = map_private_from_fd(fd, addr, len, file_off, prot);
       close(fd);
       if (!ok) {
         vm::release(addr, len);
@@ -2085,6 +2105,7 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     file_id = e.backing > 0 ? e.backing : static_cast<int>(index);
     if (file_id <= 0 || file_id >= kEntries || !g->entries[file_id].used) return 4;
     __atomic_add_fetch(&g->entries[file_id].ports, 1, __ATOMIC_ACQ_REL);
+    ++g->entries[file_id].gen;
     backing_size = g->entries[file_id].size;
     imm = g->entries[file_id].immutable;
   }
@@ -2098,6 +2119,10 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
                              : (offset > UINT64_MAX - len))) {
     port_gone(static_cast<uint64_t>(file_id));
     return 4;
+  }
+  if (len > kRemoteHi - kRemoteLo) {
+    port_gone(file_id);
+    return 3;  // KERN_NO_SPACE
   }
   const int eff_prot = cur_prot ? (cur_prot & 7) : (PROT_READ | PROT_WRITE);
   if (!copy && !imm && (eff_prot & PROT_EXEC)) {
@@ -2115,15 +2140,23 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
       return (err == EACCES || err == EPERM) ? 2 : 3;
     }
   }
-  const uint64_t file_off = e.base + offset;
+  uint64_t file_off = e.base + offset;
   if (e.backing == 0 && file_off + len > backing_size) {
     int fd = fd_for(file_id, false);
-    if (fd >= 0) {
-      struct stat st;
-      if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < file_off + len)
-        (void)ftruncate(fd, static_cast<off_t>(file_off + len));
-      close(fd);
+    bool ok = fd >= 0 && fallocate(fd, 0, static_cast<off_t>(file_off), static_cast<off_t>(len)) == 0;
+    if (fd >= 0) close(fd);
+    if (!ok) {
+      port_gone(file_id);
+      return kKernResourceShortage;
     }
+  }
+  if (copy && !imm) {
+    int snapshot = snapshot_entry(file_id, file_off, len);
+    port_gone(file_id);
+    if (snapshot < 0) return kKernResourceShortage;
+    file_id = snapshot;
+    file_off = 0;
+    imm = true;
   }
   uint64_t align = vm::kPage;
   if (mask && (mask & (mask + 1)) == 0 && mask + 1 > align) align = mask + 1;
@@ -2156,7 +2189,6 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     rm.addr.store(addr, std::memory_order_relaxed);
     rm.end.store(addr + len, std::memory_order_relaxed);
     rm.offset = file_off;
-    rm.copy = copy;
     rm.immutable = imm;
     rm.state.store(1, std::memory_order_release);
   }
@@ -2251,7 +2283,7 @@ bool on_remote_fault(uint64_t fault_addr) {
       uint64_t len = m1 - m0;
       uint64_t offset = rm.offset;
       int prot = rm.prot;
-      bool ok = realize_remote_map(eid, m0, len, offset, prot, rm.copy, rm.immutable);
+      bool ok = realize_remote_map(eid, m0, len, offset, prot, rm.immutable);
       if (ok) record_completed_mapping(m0, m1, PROT_READ);
       // Release the pending slot's reference now that the live VMA (or failure) owns the outcome.
       rm.state.store(0, std::memory_order_release);
