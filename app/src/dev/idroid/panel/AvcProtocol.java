@@ -11,6 +11,7 @@ import java.util.HashSet;
 final class AvcProtocol {
     // Bit 5 was the unfenced surface protocol. Never advertise it to an older guest.
     static final int AVC = 1, HEVC = 2, AERIAL = 4, VP9 = 8, AV1 = 16, SURFACES = 64;
+    static final int AERIAL_REQUEST = 0x49484130; // IHA0
     // 首字节与旧版的固定回复 1 区分。工厂此时没有 SPS，不能先接管再判断位深。
     static int admission(boolean avc, boolean hevcMain, boolean hevcMain10P010) {
         return 0x80 | (avc ? AVC : 0) | (hevcMain && hevcMain10P010 ? HEVC : 0);
@@ -94,12 +95,12 @@ final class AvcProtocol {
         for (int i = chroma; i < nv12.length; i++) nv12[i] = VIDEO_UV[nv12[i] & 255];
     }
 
-    AvcProtocol(DataInputStream in) throws IOException {
+    AvcProtocol(DataInputStream in, int magic, boolean aerialReady) throws IOException {
         this.in = in;
-        int magic = in.readInt();
         surfaces = (magic & 0x80000000) != 0;
         magic &= 0x7fffffff;
         aerial = magic == 0x49485632;
+        if (aerial != aerialReady) throw new IOException("Unexpected Aerial header");
         hevc = aerial || magic == 0x49485631;
         vp9 = magic == 0x49565039; // IVP9
         av1 = magic == 0x49414f31; // IAO1 (IAV1 already denotes AVC)

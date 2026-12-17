@@ -11,7 +11,7 @@ inline constexpr unsigned kAvc = 1, kHevc = 2, kAerial = 4, kVp9 = 8, kAv1 = 16,
 inline constexpr unsigned kVideo = kAvc | kHevc | kVp9 | kAv1;
 // Reject the old unqualified acknowledgement (1) on a mixed-version reattach.
 constexpr bool admitted(uint8_t reply, unsigned codec) {
-  return (codec & (kVideo | kAerial)) && (reply & ~(kVideo | kAerial | kSurfaces)) == 0x80 &&
+  return (codec & kVideo) && (reply & ~(kVideo | kAerial | kSurfaces)) == 0x80 &&
          (reply & codec) == codec;
 }
 inline unsigned requested = 0;

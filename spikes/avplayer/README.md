@@ -54,6 +54,12 @@ frames separately with the [panel tools](../../gpu/README.md).
 
 ### Aerial
 
+`fwprep` normally seeds a static Sonoma Horizon wallpaper. Boot the Mac
+guest with `--hevc-decoder`, select the installed Golden Gate movie in the
+guest's screen saver picker and start its preview. Check `iDroidVideo`
+for the decoder name, output size and frame counts. For a baseline,
+repeat on a fresh boot without the flag, using the same original movie.
+
 For the system's high-rate, temporally scalable, SDR BT.709 HEVC movies,
 the wallpaper process requests a 30 Hz substream and can wait for each
 picture before submitting the next. The listener can read ahead from
@@ -229,6 +235,11 @@ survive losing its Android codec.
   VP9, AV1 and the surface protocol respectively. The kernel checks the
   requested capabilities before returning a descriptor. The legacy reply
   of `1`, an unknown version or a missing bit leaves the guest decoder in charge.
+  Only the wallpaper client sends `IHA0` after the capability byte. This
+  asks the listener to check the open movie and reserve a decoder. A
+  one-byte reply of 1 permits IHV2. Any other result leaves the guest
+  factory in charge. Ordinary clients send their header immediately,
+  without scanning open files or starting a second decoder.
   Subsequent wire integers are big-endian 32-bit words.
   The header gives magic, width, height and length-prefixed parameter sets.
   IAV1 carries SPS/PPS for AVC. IHV1 carries VPS/SPS/PPS for HEVC. Optional

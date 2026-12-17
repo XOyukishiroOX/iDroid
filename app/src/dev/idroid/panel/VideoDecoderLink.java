@@ -185,13 +185,18 @@ final class VideoDecoderLink implements Closeable {
             } catch (IOException ignored) {}
             // connect() alone cannot distinguish a busy listener. Only an admitted
             // client should take over from the guest's existing decoder factory.
-            try (AerialDecoder aerial = mac
-                    ? AerialDecoder.open(path.getParentFile(), socket.getPeerCredentials().getPid()) : null) {
-                int mask = available;
-                if (aerial != null) mask |= AvcProtocol.AERIAL;
-                socket.getOutputStream().write(mask);
-                if ((mask & ~AvcProtocol.SURFACES) == 0x80) return;
-                new Session().run(socket, aerial, mask);
+            socket.getOutputStream().write(available);
+            if ((available & ~AvcProtocol.SURFACES) == 0x80) return;
+            DataInputStream in = new DataInputStream(socket.getInputStream());
+            int magic = in.readInt();
+            if (magic != AvcProtocol.AERIAL_REQUEST) {
+                new Session().run(socket, in, magic, null);
+                return;
+            }
+            if ((available & AvcProtocol.AERIAL) == 0) throw new IOException("Aerial unavailable");
+            try (AerialDecoder aerial = AerialDecoder.open(path.getParentFile(), socket.getPeerCredentials().getPid())) {
+                socket.getOutputStream().write(aerial != null ? 1 : 0);
+                if (aerial != null) new Session().run(socket, in, in.readInt(), aerial);
             }
         } catch (EOFException ignored) {
             // The guest can abandon a session without draining it, e.g. on a seek.
@@ -212,6 +217,7 @@ final class VideoDecoderLink implements Closeable {
         int mask = AvcProtocol.admission(avc, main, main && supports(MediaFormat.MIMETYPE_VIDEO_HEVC, true));
         if (mac) {
             mask |= AvcProtocol.SURFACES;
+            if ((mask & AvcProtocol.HEVC) != 0) mask |= AvcProtocol.AERIAL;
             if (supports(MediaFormat.MIMETYPE_VIDEO_VP9, false)) mask |= AvcProtocol.VP9;
             if (supports(MediaFormat.MIMETYPE_VIDEO_AV1, false)) mask |= AvcProtocol.AV1;
         }
@@ -338,13 +344,13 @@ final class VideoDecoderLink implements Closeable {
         private long delivered;
         private boolean outputEos, fullRange, semiPlanar, p010;
 
-        void run(LocalSocket socket, AerialDecoder aerial, int mask) throws IOException, ErrnoException {
-            DataInputStream in = new DataInputStream(socket.getInputStream());
-            stream = new AvcProtocol(in);
+        void run(LocalSocket socket, DataInputStream in, int magic, AerialDecoder aerial)
+                throws IOException, ErrnoException {
+            stream = new AvcProtocol(in, magic, aerial != null);
             if (stream.surfaces && !mac) throw new IOException("Unexpected surface request");
-            if ((stream.vp9 && (mask & AvcProtocol.VP9) == 0) || (stream.av1 && (mask & AvcProtocol.AV1) == 0))
+            if ((stream.vp9 && (available & AvcProtocol.VP9) == 0)
+                    || (stream.av1 && (available & AvcProtocol.AV1) == 0))
                 throw new IOException("Unsupported video codec");
-            if (stream.aerial && aerial == null) throw new IOException("Aerial unavailable");
             frames = new VideoFrames(socket, in, stream);
             p010 = stream.tenBit && !stream.aerial;
             DataOutputStream out = new DataOutputStream(socket.getOutputStream());
@@ -387,12 +393,14 @@ final class VideoDecoderLink implements Closeable {
                     if (closed) return;
                     if (stream.aerial) {
                         if (size == 0) break; // no guest frames outstanding, discard unrequested predictions
-                        aerial.submit(stream);
                         long deadline = SystemClock.elapsedRealtime() + 2000;
-                        while (stream.awaitingLatest() && !closed && !outputEos) {
-                            receive(out, 20000);
-                            if (SystemClock.elapsedRealtime() >= deadline)
+                        boolean matched = false;
+                        while (!matched || stream.awaitingLatest()) {
+                            if (closed || outputEos || SystemClock.elapsedRealtime() >= deadline)
                                 throw new IOException("Timed out waiting for Aerial picture");
+                            if (!matched) matched = aerial.trySubmit(stream);
+                            if (matched) aerial.readAhead(stream);
+                            receive(out, 2000);
                         }
                         stream.checkReply(outputEos, true);
                     } else submit(out, size);

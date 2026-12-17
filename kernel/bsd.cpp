@@ -279,6 +279,16 @@ Sys open_bridge(int flags, const char* name, uint8_t stream, unsigned decoder = 
       close(fd);
       return Sys::fail(d::EBUSY_);
     }
+    // Only the wallpaper factory asks the listener to inspect its open movie
+    // and reserve a decoder. Decline here while the guest can still fall back.
+    if (decoder & avc::kAerial) {
+      constexpr char request[] = "IHA0";
+      uint8_t ready;
+      if (send(fd, request, 4, MSG_NOSIGNAL) != 4 || recv(fd, &ready, 1, 0) != 1 || ready != 1) {
+        close(fd);
+        return Sys::fail(d::EBUSY_);
+      }
+    }
   }
   if ((flags & O_NONBLOCK) && fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
     const int err = errno;
@@ -851,7 +861,8 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     if (!avc::is_service(g_exe_path) || (lflags & O_ACCMODE) != O_RDWR)
       return Sys::fail(d::EACCES_);
     // A reattached listener must understand the entire negotiated protocol.
-    unsigned required = avc::active.aerial ? avc::kAerial : codec;
+    unsigned required = codec;
+    if (codec == avc::kHevc && avc::active.aerial) required |= avc::kAerial;
     if (avc::active.mac) required |= avc::kSurfaces;
     return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0, required);
   }

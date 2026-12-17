@@ -89,7 +89,7 @@ final class AerialDecoder implements Closeable {
                     || track.getInteger(MediaFormat.KEY_COLOR_RANGE, 0) != MediaFormat.COLOR_RANGE_LIMITED
                     || track.getInteger(MediaFormat.KEY_COLOR_STANDARD, 0) != MediaFormat.COLOR_STANDARD_BT709
                     || track.getInteger(MediaFormat.KEY_FRAME_RATE, 0) <= 30) return null;
-            // Decline before advertising Aerial if the track cannot supply
+            // Decline before acknowledging IHA0 if the track cannot supply
             // the substream the guest requests.
             int limit = AvcProtocol.temporalLimit(track.getByteBuffer("csd-0"),
                     track.getInteger(MediaFormat.KEY_FRAME_RATE), FRAME_RATE);
@@ -134,8 +134,8 @@ final class AerialDecoder implements Closeable {
         return limit;
     }
 
-    private void fill(long submitted) throws IOException {
-        while (!end && queued.size() < WINDOW) {
+    private void fill(long submitted, int target) throws IOException {
+        while (!end && queued.size() < target) {
             long size = extractor.getSampleSize();
             if (size < 0) {
                 end = true;
@@ -153,11 +153,10 @@ final class AerialDecoder implements Closeable {
                 extractor.advance();
                 continue;
             }
-            int index = codec.dequeueInputBuffer(queued.isEmpty() ? 100000 : 0);
-            if (index < 0) {
-                if (queued.isEmpty()) throw new IOException("No Aerial input buffer");
-                break;
-            }
+            // The codec may need an output buffer released before it gives us
+            // more input. Leave the extractor on this sample for the next pass.
+            int index = codec.dequeueInputBuffer(0);
+            if (index < 0) break;
             ByteBuffer input = codec.getInputBuffer(index);
             if (input == null || input.remaining() < size) throw new IOException("Short Aerial input buffer");
             byte[] bytes = new byte[(int) size];
@@ -174,16 +173,24 @@ final class AerialDecoder implements Closeable {
         }
     }
 
-    void submit(AvcProtocol stream) throws IOException {
+    boolean trySubmit(AvcProtocol stream) throws IOException {
         if (queued.isEmpty()) {
             if (end) {
                 extractor.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
                 end = false;
             }
-            fill(stream.submitted());
+            fill(stream.submitted(), 1);
+            if (queued.isEmpty()) {
+                if (end) throw new IOException("Missing Aerial sample");
+                return false;
+            }
         }
-        stream.matchSample(queued.pollFirst());
-        fill(stream.submitted());
+        stream.matchSample(queued.removeFirst());
+        return true;
+    }
+
+    void readAhead(AvcProtocol stream) throws IOException {
+        fill(stream.submitted(), WINDOW);
     }
 
     @Override public void close() {

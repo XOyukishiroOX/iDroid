@@ -21,7 +21,12 @@ public final class AvcProtocolTest {
     }
 
     private static AvcProtocol open(ByteBuffer data) throws IOException {
-        return new AvcProtocol(new DataInputStream(new ByteArrayInputStream(data.array(), 0, data.position())));
+        return open(data, false);
+    }
+
+    private static AvcProtocol open(ByteBuffer data, boolean aerialReady) throws IOException {
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(data.array(), 0, data.position()));
+        return new AvcProtocol(in, in.readInt(), aerialReady);
     }
 
     private static void sample(ByteBuffer data, int tag, byte[] unit) {
@@ -262,7 +267,9 @@ public final class AvcProtocolTest {
         ByteBuffer data = ByteBuffer.allocate(512).putInt(0x49485632).putInt(322).putInt(194)
                 .putInt(320).putInt(180).put(sets.array(), 12, sets.position() - 12);
         sample(data, 1, terminal);
-        AvcProtocol stream = open(data);
+        reject("IHV2 without admission", IOException.class, () -> open(data));
+        reject("IHV1 after Aerial admission", IOException.class, () -> open(sets, true));
+        AvcProtocol stream = open(data, true);
         stream.readSample();
         reject("mismatched Aerial prediction", IOException.class, () -> stream.matchSample(new byte[terminal.length]));
         if (stream.matchSample(terminal) != 1000 || stream.takeTag(1000) != 1)
