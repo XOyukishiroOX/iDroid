@@ -4,12 +4,14 @@
 // and surface key-value attachments persist across processes.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurfaceRef.h>
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 extern char** environ;
 
@@ -35,12 +37,19 @@ int main(int argc, char** argv) {
     return child_check((IOSurfaceID)strtoul(argv[2], NULL, 10));
   }
   if (argc == 3 && strcmp(argv[1], "--pixels") == 0) {
+    // Occupy the low slots closed by CLOEXEC_DEFAULT before the child's
+    // first global-ID lookup. A stale descriptor now names /dev/null.
+    int occupied[64];
+    for (int i = 0; i < 64; ++i)
+      if ((occupied[i] = open("/dev/null", O_RDONLY)) < 0) return 15;
     IOSurfaceRef s = IOSurfaceLookup((IOSurfaceID)strtoul(argv[2], NULL, 10));
     if (!s) return 12;
     if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL)) return 13;
     int result = memcmp(IOSurfaceGetBaseAddress(s), "parent", 6) ? 14 : 0;
     IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
     CFRelease(s);
+    for (int i = 0; i < 64; ++i)
+      if (close(occupied[i])) return 16;
     return result;
   }
 

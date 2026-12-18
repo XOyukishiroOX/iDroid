@@ -205,6 +205,15 @@ std::vector<int> g_plain_all;  // includes sockets being connected or waiting fo
 std::mutex g_ram_lock;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
+dev_t g_ram_dev;
+ino_t g_ram_ino;
+
+// When RLIMIT_NOFILE leaves no private slots, SETEXEC file actions can
+// close and reuse the cached number without going through fork reset.
+bool owns_low_ram_fd() {
+  struct stat st;
+  return g_ram_fd >= 0 && !fstat(g_ram_fd, &st) && st.st_dev == g_ram_dev && st.st_ino == g_ram_ino;
+}
 
 // This process's client at the host (g_lock).
 uint64_t g_client = 0, g_key = 0;
@@ -741,9 +750,14 @@ void reset() {
   give_back();
 }
 
-void before_fork() { g_plain_lock.lock(); }
+void before_fork() {
+  g_plain_lock.lock();
+  // Keep recvmsg, relocation and cache publication on one side of fork.
+  g_ram_lock.lock();
+}
 
 void after_fork(bool child) {
+  g_ram_lock.unlock();
   if (child) close_plain();
   g_plain_lock.unlock();
 }
@@ -755,11 +769,10 @@ void reset_after_fork() {
   new (&g_plain_lock) std::mutex();
   close_plain();  // also called on execve without a fork
   new (&g_ram_lock) std::mutex();
-  // A child may have inherited a lookup in progress, or a low descriptor
-  // when the high range was full. Drop those before spawn's file actions.
-  // Existing IOSurface mappings do not depend on keeping this fd open.
+  // Exec can also reach here without before_fork. Drop low slots before
+  // file actions, closing only a descriptor that still names our backing.
   if (g_ram_fd < fileport::kPrivate) {
-    if (g_ram_fd >= 0) ::close(g_ram_fd);
+    if (owns_low_ram_fd()) ::close(g_ram_fd);
     g_ram_fd = -1;
     g_ram_size = 0;
   }
@@ -978,6 +991,10 @@ bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t
 bool surface_ram(int* fd, uint64_t* size) {
   if (g_host.empty()) return false;
   std::lock_guard<std::mutex> hold(g_ram_lock);
+  if (g_ram_fd >= 0 && g_ram_fd < fileport::kPrivate && !owns_low_ram_fd()) {
+    g_ram_fd = -1;
+    g_ram_size = 0;
+  }
   if (g_ram_fd == -1) {
     g_ram_fd = -2;
     const int link = dial();
@@ -989,8 +1006,20 @@ bool surface_ram(int* fd, uint64_t* size) {
       std::vector<uint8_t> bytes;
       int file = -1;
       if (exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 && rp.out[0] != 0) {
+        int backing = prefer_private(file);
+        if (backing < fileport::kPrivate) {
+          struct stat st;
+          if (fstat(backing, &st) < 0) {
+            ::close(backing);
+            ::close(link);
+            g_ram_fd = -1;
+            return false;
+          }
+          g_ram_dev = st.st_dev;
+          g_ram_ino = st.st_ino;
+        }
         g_ram_size = rp.out[0];
-        g_ram_fd = prefer_private(file);
+        g_ram_fd = backing;
       } else if (file >= 0) {
         ::close(file);
       }
