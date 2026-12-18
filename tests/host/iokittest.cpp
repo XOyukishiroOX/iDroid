@@ -573,6 +573,15 @@ static void test_trackpad_scroll(const uint32_t* pointer) {
   contact(0, 2);
   expect("a cancelled contact suppresses the right click", pointer[2], offset);
   offset = pointer[2];
+  contact(0, 0);
+  contact(1, 0);
+  hostlink::deliver_input({.kind = Input::kTrackpad, .source = 2, .a = 0, .b = 1, .x = .5f, .y = .45f});
+  expect("an untimestamped contact scrolls on arrival", scrolled(0, 1), 1);
+  hostlink::deliver_input({.kind = Input::kTrackpad, .source = 2, .a = 1, .b = 1, .x = .5f, .y = .55f});
+  expect("a later untimestamped movement cannot cancel the first", scrolled(0, -1), 1);
+  contact(0, 2);
+  contact(1, 2);
+  offset = pointer[2];
   for (float step : {3.f, 16.f}) {
     contact(0, 0);
     contact(1, 0);

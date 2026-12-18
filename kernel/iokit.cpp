@@ -3027,6 +3027,8 @@ void input_from_host(const hostlink::Input& in) {
             g_trackpad.pending = true;
             g_trackpad.pending_finger = fi;
             g_trackpad.sample_ns = in.time_ns;
+            // Without IDTM each contact is a separate arrival.
+            if (!in.time_ns) finish_sample();
           }
           return;
         }
