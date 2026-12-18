@@ -278,6 +278,26 @@ public final class IosFiles extends DocumentsProvider {
         return mime(f, f.isDirectory());
     }
 
+    // Files rebuilds its navigation stack even for ACTION_VIEW of a root
+    // directory. Without this it can silently show Android Downloads.
+    @Override
+    public DocumentsContract.Path findDocumentPath(String parentId, String id) throws FileNotFoundException {
+        if (!file(id).exists()) throw new FileNotFoundException(id);
+        if (parentId != null && !parentId.equals(id) && !isChildDocument(parentId, id))
+            throw new FileNotFoundException(id);
+        String rootId = root(id);
+        String top = parentId == null ? rootId + ":" : parentId;
+        ArrayList<String> path = new ArrayList<>();
+        for (String part = id; ; part = parent(part)) {
+            path.add(part);
+            if (part.equals(top)) break;
+            if (part.equals(rootId + ":")) throw new FileNotFoundException(id);
+        }
+        java.util.Collections.reverse(path);
+        // A tree grant must not disclose the root or any parent above it.
+        return new DocumentsContract.Path(parentId == null ? rootId : null, path);
+    }
+
     @Override
     public boolean isChildDocument(String parentId, String id) {
         if (!root(parentId).equals(root(id))) return false;
