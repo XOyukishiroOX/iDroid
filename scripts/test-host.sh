@@ -77,6 +77,8 @@ HOST_TESTS="
   gpuperftest
   cputopotest
   iosurfacetest
+  avcseektest
+  videosurfacetest
   plainformtest
   panelreadtest
   regiontest
@@ -99,9 +101,9 @@ HOST_TESTS="
   clipboardrestoretest
   coalitionpolicytest
   systemeventtest
-  avcseektest
-  videosurfacetest
+  mmaptailtest
   workqueue_pending
+  sandboxtest
 "
 
 have_prebuilt_tests() {
@@ -162,7 +164,7 @@ if [ -x "$CXX" ]; then
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
   for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fileport hostlink \
-           identity iokit iosurface ipc kevent log memobj mig path proc scaler sem sensors shm signals \
+           identity iokit iosurface ipc kevent log memobj mig path proc sandbox scaler sem sensors shm signals \
            torch vm wifi; do
     # shellcheck disable=SC2086
     spawn "$CXX" $KFLAGS -c "kernel/$k.cpp" -o "$OBJ/$k.o"
@@ -222,6 +224,8 @@ if [ -x "$CXX" ]; then
   link_test gpuperftest    tests/host/gpuperftest.cpp
   link_test cputopotest    tests/host/cputopotest.cpp
   link_test iosurfacetest  tests/host/iosurfacetest.cpp "$OBJ/iosurface.o"
+  link_test avcseektest     tests/host/avcseektest.cpp
+  link_test videosurfacetest tests/host/videosurfacetest.cpp kernel/bsd.cpp "$OBJ/log.o"
   link_test plainformtest  tests/host/plainformtest.cpp
   link_test panelreadtest  tests/host/panelreadtest.cpp
   link_test regiontest     tests/host/regiontest.cpp
@@ -242,9 +246,9 @@ if [ -x "$CXX" ]; then
   link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
   link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
   link_test systemeventtest tests/host/systemeventtest.cpp
-  link_test avcseektest     tests/host/avcseektest.cpp
-  link_test videosurfacetest tests/host/videosurfacetest.cpp kernel/bsd.cpp "$OBJ/log.o"
+  link_test mmaptailtest tests/host/mmaptailtest.cpp
   link_test workqueue_pending tests/host/workqueue_pending.cpp
+  link_test sandboxtest    tests/host/sandboxtest.cpp
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -392,6 +396,16 @@ if [ "$TARGET" = local ] && [ ! -x build/host/iosurfacetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/iosurfacetest.cpp kernel/iosurface.cpp -o build/host/iosurfacetest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/avcseektest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/avcseektest.cpp -o build/host/avcseektest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/videosurfacetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/videosurfacetest.cpp kernel/bsd.cpp kernel/log.cpp -o build/host/videosurfacetest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/plainformtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/plainformtest.cpp -o build/host/plainformtest
@@ -499,20 +513,18 @@ if [ "$TARGET" = local ] && [ ! -x build/host/systemeventtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/systemeventtest.cpp -o build/host/systemeventtest
 fi
-if [ "$TARGET" = local ] && [ ! -x build/host/avcseektest ]; then
-  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
-    -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/avcseektest.cpp -o build/host/avcseektest
-fi
-if [ "$TARGET" = local ] && [ ! -x build/host/videosurfacetest ]; then
-  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
-    -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/videosurfacetest.cpp kernel/bsd.cpp kernel/log.cpp -o build/host/videosurfacetest
+if [ "$TARGET" = local ] && [ ! -x build/host/mmaptailtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/mmaptailtest.cpp -o build/host/mmaptailtest
 fi
 # Portable pending-order regression; no firmware or full kernel needed.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqueue_pending ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/workqueue_pending.cpp -o build/host/workqueue_pending
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/sandboxtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/sandboxtest.cpp -o build/host/sandboxtest
 fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
