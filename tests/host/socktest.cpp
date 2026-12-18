@@ -13,7 +13,9 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -22,12 +24,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <string>
+#include <thread>
 
 #include "../../kernel/gen/trap_names.inc"
 #include "../../kernel/commpage.h"
@@ -37,12 +41,16 @@
 #include "../../kernel/network_route.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/threads.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
 static std::string test_root = "/";
 static uint32_t route_addr;  // the IPv4 source address, 0 when there is no route
 static int route_source = -1;
+static bool limited_probe, lazy_epoll;
+static int probe_epoll = -1;
+static int route_probes = 0;
 static uint64_t mock_time = 1000;
 
 namespace idroid {
@@ -76,6 +84,7 @@ bool prepare_write(uint64_t, uint64_t) { return false; }
 }  // namespace memobj
 namespace kevent {
 bool watch_network(int fd) {
+  if (lazy_epoll && probe_epoll < 0) probe_epoll = epoll_create1(EPOLL_CLOEXEC);
   route_source = fd;
   return true;
 }
@@ -144,7 +153,15 @@ bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* 
 int net_lo_closing(int fd);
 void net_lo_closed(int port);
 uint32_t dns_scope_id(const char* zone);
-uint32_t net_ipv4_source() { return route_addr; }
+uint32_t net_ipv4_source() {
+  ++route_probes;
+  if (limited_probe) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    close(fd);
+  }
+  return route_addr;
+}
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!vm::range_in_guest(src, n)) return false;
   memcpy(dst, reinterpret_cast<void*>(src), n);
@@ -479,11 +496,83 @@ static void necp_monitor() {
   close(second);
   close(replacement);
   check("NECP last close removes watch", fcntl(route_source, F_GETFD) == -1 && errno == EBADF);
+  std::string v4 = std::string(dir) + "/network-v4";
+  check("NECP failed snapshot withdrawn", unlink(v4.c_str()) == 0);
+  std::string dns = std::string(dir) + "/network-dns";
+  int policy = open(dns.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+  check("NECP retry policy published", policy >= 0 && close(policy) == 0);
+  auto retry = call(B_necp_open, {});
+  int waiting = int(retry.v0);
+  check("NECP retry subscriber drains offline result",
+        !retry.err && add(waiting) && consume(waiting, false) && !readable(waiting));
+  // No rename or timer tick: a pending-result read must still probe the live route.
+  route_addr = htonl(0x0a000002);
+  check("NECP retry read sees recovery before publication", consume(waiting, true) && !readable(waiting));
+  route_addr = 0;
+  mock_time += 15 * commpage::kFrequency;
+  check("NECP retry read observes loss after grace", consume(waiting, false) && !readable(waiting));
+  check("NECP restored snapshot wakes idle retry subscriber",
+        publish_route(true, 0x0a000002) && readable(waiting) && consume(waiting, true));
+  route_addr = 0;
+  mock_time += 15 * commpage::kFrequency;
+  check("NECP second withdrawal reaches retry watch", unlink(v4.c_str()) == 0 && readable(route_source, 1000));
+  trap::necp_route_event();
+  check("NECP retry subscriber drains second loss", readable(waiting) && consume(waiting, false));
+  route_addr = htonl(0x0a000002);
+  check("NECP retry read survives repeated withdrawal", consume(waiting, true) && !readable(waiting));
+  trap::net_fd_closed(waiting);
+  close(waiting);
+  // The fake epoll callback retains the last watch number after the kernel
+  // closes it. Clear that test-only handle before the next initial publication.
+  route_source = -1;
+  check("NECP route restored for fresh subscription", publish_route(true, 0x0a000002));
+  auto ordinary = call(B_necp_open, {});
+  int present = int(ordinary.v0);
+  check("NECP fresh published subscription drains route", !ordinary.err && add(present) && consume(present, true));
+  const int probes_before = route_probes;
+  (void)consume(present, true);
+  check("NECP published subscription avoids retry polling", route_probes == probes_before);
+  trap::net_fd_closed(present);
+  close(present);
+  unlink(v4.c_str());
+  unlink(dns.c_str());
   close(stop[1]);
   int publisher_status = 0;
   check("NECP publisher exits", waitpid(publisher, &publisher_status, 0) == publisher && publisher_status == 0);
   unlink((std::string(dir) + "/network-dns.lock").c_str());
-  unlink((std::string(dir) + "/network-v4").c_str());
+  route_source = -1;
+  policy = open(dns.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+  check("NECP resource test empty panel policy", policy >= 0 && close(policy) == 0);
+  // Reuse the original resource-limit fixture, independently of on-read polling:
+  // trigger the later sample with the existing timer entry point.
+  auto limited = [&](int slots) {
+    pid_t child = fork();
+    if (child == 0) {
+      limited_probe = true;
+      lazy_epoll = slots > 1;
+      route_addr = htonl(0x0a000002);
+      auto sub = call(B_necp_open, {});
+      int fd = int(sub.v0), spare[3];
+      rlimit limit{};
+      if (sub.err || getrlimit(RLIMIT_NOFILE, &limit)) _exit(1);
+      for (int i = 0; i < slots; ++i)
+        if ((spare[i] = dup(fd)) < 0) _exit(2);
+      limit.rlim_cur = spare[slots - 1] + 1;
+      for (int i = 0; i < slots; ++i) close(spare[i]);
+      if (setrlimit(RLIMIT_NOFILE, &limit) || !add(fd) || !consume(fd, true)) _exit(3);
+      if (lazy_epoll && probe_epoll != spare[0]) _exit(4);
+      if (slots < 3) _exit(route_source < 0 ? 0 : 5);
+      if (route_source < 0 || call(B_necp_open, {}).err) _exit(6);
+      route_addr = htonl(0x0a000003);
+      trap::necp_route_tick();
+      _exit(readable(fd) && consume(fd, true) && fcntl(route_source, F_GETFD) < 0 && errno == EBADF ? 0 : 7);
+    }
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  };
+  check("NECP retry watch leaves the final socket slot for polling", limited(1));
+  check("NECP lazy epoll takes priority over the retry watch", limited(2));
+  check("NECP retry watch yields to a later probe under pressure", limited(3));
+  unlink(dns.c_str());
   rmdir(test_root.c_str());
   rmdir(dir);
   test_root = "/";
@@ -675,6 +764,92 @@ static void rights_control_truncation() {
   close(pipefd[0]); close(pipefd[1]); close(pair[0]); close(pair[1]);
 }
 
+// SO_SNDBUF and SO_RCVBUF read back as they were set, up to the firmware's
+// kern.ipc.maxsockbuf (8 MiB), where Linux reads back twice what it kept. The sizes are the
+// socket's: a duplicate shares them, however many other sockets set theirs, and a socket made
+// later on the same descriptor number starts with the host's.
+static void socket_buffer_sizes() {
+  constexpr uint64_t kSndBuf = 0x1001, kRcvBuf = 0x1002;
+  constexpr int32_t kSbMax = 8 * 1024 * 1024;
+  // Each thread its own guest buffer (value at +0, length at +8).
+  auto set = [](int fd, uint64_t opt, int32_t v, size_t buf = kData) {
+    *P<int32_t>(buf) = v;
+    return call(B_setsockopt, {static_cast<uint64_t>(fd), 0xffff, opt, G(buf), 4}).err;
+  };
+  auto get = [](int fd, uint64_t opt, size_t buf = kData) -> int64_t {
+    *P<uint32_t>(buf + 8) = 4;
+    *P<int32_t>(buf) = -1;
+    auto r = call(B_getsockopt, {static_cast<uint64_t>(fd), 0xffff, opt, G(buf), G(buf + 8)});
+    return r.err ? -static_cast<int64_t>(r.err) : *P<int32_t>(buf);
+  };
+  int u = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+  check("SO_RCVBUF INT_MAX reads back kern.ipc.maxsockbuf (8 MiB)",
+        u >= 0 && set(u, kRcvBuf, INT32_MAX) == 0 && get(u, kRcvBuf) == kSbMax);
+  check("SO_SNDBUF 50000 reads back 50000, SO_RCVBUF unchanged",
+        set(u, kSndBuf, 50000) == 0 && get(u, kSndBuf) == 50000 && get(u, kRcvBuf) == kSbMax);
+  check("SO_RCVBUF 0 is EINVAL and changes nothing",
+        set(u, kRcvBuf, 0) == darwin::EINVAL_ && get(u, kRcvBuf) == kSbMax);
+  int alias = dup(u);
+  trap::necp_duplicated(u, alias);
+  check("a duplicate reads the sizes", get(alias, kRcvBuf) == kSbMax && get(alias, kSndBuf) == 50000);
+  check("a size set through the duplicate reads back on the original",
+        set(alias, kRcvBuf, 70000) == 0 && get(u, kRcvBuf) == 70000);
+  for (int i = 0; i < 300; ++i) {
+    int other = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+    set(other, kRcvBuf, 4096 + i);
+    close(other);
+    trap::net_fd_closed(other);
+  }
+  check("the sizes stay after 300 other sockets set theirs",
+        get(u, kRcvBuf) == 70000 && get(u, kSndBuf) == 50000);
+  // Both sizes set at once from two threads: each keeps its own last value.
+  std::thread snd([&] { for (int i = 1; i <= 2000; ++i) set(u, kSndBuf, 10000 + i, kData + 4096); });
+  std::thread rcv([&] { for (int i = 1; i <= 2000; ++i) set(alias, kRcvBuf, 20000 + i, kData + 8192); });
+  snd.join();
+  rcv.join();
+  check("SO_SNDBUF and SO_RCVBUF set at once from two threads",
+        get(u, kSndBuf) == 12000 && get(alias, kRcvBuf) == 22000);
+  close(alias);
+  trap::net_fd_closed(alias);
+  close(u);
+  trap::net_fd_closed(u);
+  int fresh = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+  check("a new socket on the same descriptor number starts with the host's size",
+        (fresh == u || fresh == alias) && get(fresh, kRcvBuf) != 22000 && get(fresh, kRcvBuf) > 0);
+  close(fresh);
+  trap::net_fd_closed(fresh);
+
+  // One thread sets SO_RCVBUF while another closes the socket and makes a new one on the
+  // number: a size the guest reads back is one the host socket was given (the new socket never
+  // takes the old one's). Read the guest's value first, so a set between the two reads cannot
+  // look like one.
+  std::atomic<int> cur{static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0)};
+  std::atomic<bool> done{false};
+  std::thread setter([&] {
+    while (!done.load(std::memory_order_acquire)) set(cur.load(), kRcvBuf, 30000, kData + 4096);
+  });
+  int phantom = 0;
+  for (int i = 0; i < 3000; ++i) {
+    int fd = cur.load();
+    close(fd);
+    trap::net_fd_closed(fd);
+    int next = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+    cur.store(next);
+    int64_t guest = get(next, kRcvBuf, kData + 8192);
+    int host = 0;
+    socklen_t hn = sizeof host;
+    getsockopt(next, SOL_SOCKET, SO_RCVBUF, &host, &hn);
+    if (guest == 30000 && host != 60000) ++phantom;
+  }
+  done.store(true, std::memory_order_release);
+  setter.join();
+  close(cur.load());
+  trap::net_fd_closed(cur.load());
+  printf("  (%d of 3000 new sockets read back a size their host socket was not given)\n", phantom);
+  check("a size set while the descriptor is closed and reused stays with the socket it was set on",
+        phantom == 0);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
@@ -688,6 +863,7 @@ int main() {
   pending_error();
   ipv4_control_prefix();
   rights_control_truncation();
+  socket_buffer_sizes();
 
   // A listener on the loopback and one connection to it.
   trap::Sys r = call(B_socket, {2, SOCK_STREAM, 0});
@@ -2030,6 +2206,65 @@ int main() {
       check("connect global IPv6 on AF_INET socket preserves EAFNOSUPPORT",
             call(B_connect, {v4s.v0, G(kAddr), 28}).err == darwin::EAFNOSUPPORT_);
       close(static_cast<int>(v4s.v0));
+    }
+
+    // Verify resolve4 releases constrained workqueue concurrency via BlockingGuard.
+    // Use a private temporary root with an empty network-dns file so resolve4_linux_dns
+    // never queries /etc/resolv.conf on hosts without dnsproxyd.
+    {
+      const char* tmp = getenv("TMPDIR");
+      if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+      char dns_tmp[4096];
+      snprintf(dns_tmp, sizeof dns_tmp, "%s/socktest_bg_XXXXXX", tmp);
+      if (!mkdtemp(dns_tmp)) {
+        check("BlockingGuard temporary directory", false);
+      } else {
+        std::string saved_root = test_root;
+        std::string tmp_base = dns_tmp;
+        std::string tmp_root = tmp_base + "/root";
+        std::string tmp_dns = tmp_base + "/network-dns";
+        bool root_ok = mkdir(tmp_root.c_str(), 0700) == 0;
+        int dfd = root_ok ? open(tmp_dns.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600) : -1;
+        bool dns_ok = dfd >= 0;
+        if (dfd >= 0) close(dfd);
+        if (!root_ok || !dns_ok) {
+          check("BlockingGuard DNS fixture setup", false);
+        } else {
+          test_root = tmp_root;
+
+          static int guard_enters = 0;
+          static int guard_leaves = 0;
+          guard_enters = 0;
+          guard_leaves = 0;
+          auto* prev_enter = idroid::threads::g_blocking_enter;
+          auto* prev_leave = idroid::threads::g_blocking_leave;
+          bool prev_worker = idroid::threads::t_constrained_worker;
+          idroid::threads::g_blocking_enter = [](bool* active) {
+            ++guard_enters;
+            *active = true;
+          };
+          idroid::threads::g_blocking_leave = [](bool active) {
+            if (active) ++guard_leaves;
+          };
+          idroid::threads::t_constrained_worker = true;
+
+          const char host[] = "nonexistent.invalid";
+          memcpy(gmem + kAddr, host, sizeof host - 1);
+          *P<uint64_t>(kLen) = 16;
+          uint64_t ra[6] = {0, 0, G(kData), G(kLen), G(kAddr), sizeof host - 1};
+          (void)trap::resolve4(ra);
+
+          idroid::threads::t_constrained_worker = prev_worker;
+          idroid::threads::g_blocking_enter = prev_enter;
+          idroid::threads::g_blocking_leave = prev_leave;
+          test_root = saved_root;
+          check("resolve4 enters and leaves BlockingGuard on constrained worker",
+                guard_enters == 1 && guard_leaves == 1);
+        }
+        if (dns_ok) unlink(tmp_dns.c_str());
+        if (root_ok) rmdir(tmp_root.c_str());
+        rmdir(tmp_base.c_str());
+      }
     }
   }
 
