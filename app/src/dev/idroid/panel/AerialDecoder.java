@@ -34,6 +34,7 @@ final class AerialDecoder implements Closeable {
     private static final int FRAME_RATE = 30;
     private final MediaExtractor extractor;
     final MediaCodec codec;
+    final boolean semiPlanar;
     private final MediaFormat track;
     private final ByteBuffer sample = ByteBuffer.allocateDirect(AvcProtocol.MAX_SAMPLE);
     private final ArrayDeque<byte[]> queued = new ArrayDeque<>();
@@ -99,12 +100,12 @@ final class AerialDecoder implements Closeable {
             format.setByteBuffer("csd-0", track.getByteBuffer("csd-0").duplicate());
             format.setInteger(MediaFormat.KEY_PROFILE, track.getInteger(MediaFormat.KEY_PROFILE));
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar);
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
             format.setInteger(MediaFormat.KEY_PRIORITY, 0);
             decoder = VideoDecoderLink.decoder(format, mime, false);
             format.setInteger(MediaFormat.KEY_OPERATING_RATE, FRAME_RATE);
             if (!VideoDecoderLink.startDecoder(decoder, format, true)) return null;
-            AerialDecoder ready = new AerialDecoder(source, decoder, track, limit);
+            AerialDecoder ready = new AerialDecoder(source, decoder, track, limit, VideoDecoderLink.isSemiPlanar(format));
             source = null;
             decoder = null;
             return ready;
@@ -117,11 +118,12 @@ final class AerialDecoder implements Closeable {
         }
     }
 
-    private AerialDecoder(MediaExtractor extractor, MediaCodec codec, MediaFormat track, int limit) {
+    private AerialDecoder(MediaExtractor extractor, MediaCodec codec, MediaFormat track, int limit, boolean semiPlanar) {
         this.extractor = extractor;
         this.codec = codec;
         this.track = track;
         this.limit = limit;
+        this.semiPlanar = semiPlanar;
     }
 
     int configure(AvcProtocol stream) throws IOException {
