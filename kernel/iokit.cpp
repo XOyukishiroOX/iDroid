@@ -2194,7 +2194,10 @@ struct {
   bool down[2];
   bool moved, two_finger, tap_drag, dragging, scrolling;
   int source;
-  float start_x, start_y, last_x[2], last_y[2];
+  float start_x[2], start_y[2], last_x[2], last_y[2];
+  uint32_t pending_finger;
+  uint64_t sample_ns;
+  bool pending;
   double scroll_x, scroll_y;
   uint64_t down_ns, last_tap_ns;
 } g_trackpad{};
@@ -2954,6 +2957,18 @@ void input_from_host(const hostlink::Input& in) {
         else { *out_dx = raw_dx; *out_dy = raw_dy; }
       };
       const uint64_t when = in.time_ns ? in.time_ns : now_ns();
+      auto finish_sample = [&] {
+        g_trackpad.pending = false;
+        const double sx = g_trackpad.scroll_x, sy = g_trackpad.scroll_y;
+        const double slop = g_trackpad.scrolling ? 0.5 : 4.0;
+        if (sx * sx + sy * sy <= slop * slop) return;
+        g_trackpad.moved = g_trackpad.scrolling = true;
+        // One Mac wheel unit moves a WebKit document by 40 points.
+        constexpr double kWheelPerPixel = -1.0 / 40.0;
+        wheel_from_host(*p, static_cast<float>(sy * kWheelPerPixel),
+                        static_cast<float>(sx * kWheelPerPixel), g_trackpad.sample_ns);
+        g_trackpad.scroll_x = g_trackpad.scroll_y = 0.0;
+      };
       if (in.b == 0) {  // finger down
         if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
           // The first contact of a scroll can look like the second tap of
@@ -2965,8 +2980,7 @@ void input_from_host(const hostlink::Input& in) {
           g_trackpad.moved = false;
           g_trackpad.two_finger = false;
           g_trackpad.dragging = false;
-          g_trackpad.start_x = cx;
-          g_trackpad.start_y = cy;
+          g_trackpad.pending = false;
         } else if (g_trackpad.source != in.source) {
           return;
         } else {
@@ -2978,6 +2992,8 @@ void input_from_host(const hostlink::Input& in) {
           g_trackpad.scrolling = false;
           g_trackpad.scroll_x = g_trackpad.scroll_y = 0.0;
         }
+        g_trackpad.start_x[fi] = cx;
+        g_trackpad.start_y[fi] = cy;
         g_trackpad.down[fi] = true;
         g_trackpad.last_x[fi] = cx;
         g_trackpad.last_y[fi] = cy;
@@ -2991,27 +3007,32 @@ void input_from_host(const hostlink::Input& in) {
         double dx = 0.0, dy = 0.0;
         rotate_delta(raw_dx, raw_dy, &dx, &dy);
         if (g_trackpad.two_finger) {
-          // Android sends the contacts separately. Each accounts for half the
-          // displacement of the pair. Ignore the trailing finger after lift.
           if (!g_trackpad.down[1 - fi]) return;
-          const double sx = g_trackpad.scroll_x += dx * 0.5;
-          const double sy = g_trackpad.scroll_y += dy * 0.5;
-          // Let two fingers settle for a secondary click. Once scrolling,
-          // accumulate subpixel steps instead of losing slow movement.
-          const double slop = g_trackpad.scrolling ? 0.5 : 4.0;
-          if (sx * sx + sy * sy <= slop * slop) return;
-          g_trackpad.moved = g_trackpad.scrolling = true;
-          // The Mac pointer service turns one wheel unit into 40 points in
-          // WebKit. Move the content with the fingers, not the scroll bars.
-          constexpr double kWheelPerPixel = -1.0 / 40.0;
-          wheel_from_host(*p, static_cast<float>(sy * kWheelPerPixel),
-                          static_cast<float>(sx * kWheelPerPixel), in.time_ns);
-          g_trackpad.scroll_x = g_trackpad.scroll_y = 0.0;
+          // Opposing fingers can move far without moving their midpoint.
+          // Suppress tap-to-click independently of the scroll threshold.
+          const double tx = (cx - g_trackpad.start_x[fi]) * kPanelWidth;
+          const double ty = (cy - g_trackpad.start_y[fi]) * kPanelHeight;
+          if (tx * tx + ty * ty > 8 * 8) g_trackpad.moved = true;
+
+          // PanelView gives both contacts in a sample the same timestamp.
+          // Decide on the combined movement, also accepting a client that
+          // sends only the changed contact (flush at next sample or lift).
+          if (g_trackpad.pending && (g_trackpad.sample_ns != in.time_ns || g_trackpad.pending_finger == fi))
+            finish_sample();
+          g_trackpad.scroll_x += dx * 0.5;
+          g_trackpad.scroll_y += dy * 0.5;
+          if (g_trackpad.pending) {
+            finish_sample();
+          } else {
+            g_trackpad.pending = true;
+            g_trackpad.pending_finger = fi;
+            g_trackpad.sample_ns = in.time_ns;
+          }
           return;
         }
         if (fi == 0 && !g_trackpad.moved) {
-          const double tx = static_cast<double>(cx - g_trackpad.start_x) * kPanelWidth;
-          const double ty = static_cast<double>(cy - g_trackpad.start_y) * kPanelHeight;
+          const double tx = static_cast<double>(cx - g_trackpad.start_x[fi]) * kPanelWidth;
+          const double ty = static_cast<double>(cy - g_trackpad.start_y[fi]) * kPanelHeight;
           if (tx * tx + ty * ty <= 64.0) {
             if (g_trackpad.tap_drag) return;
           } else {
@@ -3031,6 +3052,8 @@ void input_from_host(const hostlink::Input& in) {
           pointer_from_host(*p, dx * 0.85, dy * 0.85, in.time_ns);
         }
       } else {  // finger up / cancel
+        if (g_trackpad.pending && in.b == 2) finish_sample();
+        g_trackpad.pending = false;
         if (in.b == 3) g_trackpad.moved = true;  // a later up cannot complete a cancelled tap
         g_trackpad.down[fi] = false;
         if (!g_trackpad.down[0] && !g_trackpad.down[1]) {

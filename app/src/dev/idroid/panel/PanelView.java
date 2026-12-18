@@ -2205,8 +2205,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 // has no position. Do not turn a relative pad into a mouse
                 // or release a held button on a buttonless scroll event.
                 if (e.isFromSource(InputDevice.SOURCE_MOUSE)
-                        && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
+                        && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) {
+                    // A relative device or a different panel can move the
+                    // guest cursor without changing our last mouse position.
+                    mouseHasLast = false;
                     updateMousePointer(e, viewW, viewH, fromExternal, mouseButtons);
+                }
                 // Android reports positive up/right. On the Mac pointer service
                 // positive wheel events advance the document down/right.
                 float sign = naturalScroll ? 1f : -1f;

@@ -519,8 +519,8 @@ static uint32_t* open_hid_queue(uint64_t node, uint64_t& conn) {
 static void test_trackpad_scroll(const uint32_t* pointer) {
   using Input = hostlink::Input;
   uint64_t now = 3'000'000'000;
-  auto contact = [&](uint32_t finger, uint32_t phase, float x = .5f, float y = .5f) {
-    now += 8'000'000;
+  auto contact = [&](uint32_t finger, uint32_t phase, float x = .5f, float y = .5f, bool same_sample = false) {
+    if (!same_sample) now += 8'000'000;
     hostlink::deliver_input({.kind = Input::kTrackpad, .source = 2, .a = finger, .b = phase,
                              .x = x, .y = y, .time_ns = now});
   };
@@ -554,10 +554,12 @@ static void test_trackpad_scroll(const uint32_t* pointer) {
   contact(0, 0);
   contact(1, 0);
   contact(0, 1, .55f);
-  contact(1, 1, .55f);
+  expect("the first contact alone does not emit half a scroll", pointer[2], offset);
+  contact(1, 1, .55f, .5f, true);
   expect("horizontal scroll tracks both fingers at the Mac wheel scale",
          scrolled(-1, 0, identity::get().panel_width * .05), 1);
   contact(1, 1, .55f, .45f);
+  contact(0, 1, .55f, .5f, true);
   expect("scroll follows the centroid when only the second finger moves",
          scrolled(0, 1, identity::get().panel_height * .025), 1);
   contact(1, 2);
@@ -571,11 +573,24 @@ static void test_trackpad_scroll(const uint32_t* pointer) {
   contact(0, 2);
   expect("a cancelled contact suppresses the right click", pointer[2], offset);
   offset = pointer[2];
+  for (float step : {3.f, 16.f}) {
+    contact(0, 0);
+    contact(1, 0);
+    for (int i = 1; i <= 5; ++i) {
+      float dx = i * step / identity::get().panel_width;
+      contact(1, 1, .5f + dx);
+      contact(0, 1, .5f - dx, .5f, true);
+    }
+    contact(0, 2);
+    contact(1, 2);
+    expect("a pinch neither scrolls nor right-clicks", pointer[2], offset);
+    offset = pointer[2];
+  }
   iokit::g_touch_rotate = 90;
   contact(0, 0);
   contact(1, 0);
   contact(0, 1, .53f, .54f);
-  contact(1, 1, .53f, .54f);
+  contact(1, 1, .53f, .54f, true);
   contact(0, 2);
   contact(1, 2);
   expect("diagonal scrolling follows display rotation", scrolled(1, -1), 1);
@@ -612,6 +627,16 @@ static void test_trackpad_scroll(const uint32_t* pointer) {
   contact(1, 2);
   contact(0, 2);
   expect("scrolling immediately after a tap does not double-click", scrolled(0, 1), 1);
+  tap();
+  offset = pointer[2];
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 1, .55f, .45f);
+  contact(1, 1, .55f, .45f, true);
+  contact(1, 2);
+  contact(0, 2);
+  expect("a diagonal scroll after focus emits just one wheel report",
+         pointer[2] == offset + 60 && scrolled(-1, 1), 1);
   tap();
   offset = pointer[2];
   contact(0, 0);
