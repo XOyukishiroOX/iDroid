@@ -961,11 +961,44 @@ func refreshMacLaunchd(root string) error {
 	return applyMacLaunchdPruning(root)
 }
 
-// ensureMacDNSJob registers dev.idroid.dns in macOS's launchd cache and LaunchDaemons
-// directory when /usr/libexec/idroid-dns is installed, taking com.apple.dnssd.service
-// over from mDNSResponder (mirroring ownJobs on iOS). Removing the binary restores
-// mDNSResponder's service cleanly.
-func ensureMacDNSJob(root string) error {
+const macInputJobKey = "/System/Library/LaunchAgents/dev.idroid.mac-input.plist"
+const macInputProgram = "/usr/libexec/idroid-mac-input"
+
+// The input source belongs to the logged-in user. Keep the on-disk agent and
+// launchd's cached job in sync, including after re-pruning from .orig.
+func syncMacInputJob(path string, jobs map[string]any, installed bool) (bool, error) {
+	if !installed {
+		_, changed := jobs[macInputJobKey]
+		delete(jobs, macInputJobKey)
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return false, err
+		}
+		return changed, nil
+	}
+	job := map[string]any{
+		"Label":                  "dev.idroid.mac-input",
+		"ProgramArguments":       []any{macInputProgram},
+		"LimitLoadToSessionType": "Aqua",
+		"RunAtLoad":              true,
+	}
+	b, err := plist.Marshal(job, plist.XMLFormat)
+	if err != nil {
+		return false, err
+	}
+	if prev, err := os.ReadFile(path); err != nil || !bytes.Equal(prev, b) {
+		if err := writeFileAtomicMode(path, b, 0o444); err != nil {
+			return false, err
+		}
+	}
+	changed := !reflect.DeepEqual(jobs[macInputJobKey], job)
+	jobs[macInputJobKey] = job
+	return changed, nil
+}
+
+// Register the Mac binaries installed by GuestFiles in one pass over launchd's
+// cache. dev.idroid.dns takes com.apple.dnssd.service over from mDNSResponder
+// while installed. The input agent is independent of the DNS service.
+func ensureMacGuestJobs(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
@@ -981,6 +1014,15 @@ func ensureMacDNSJob(root string) error {
 	if plistErr != nil && !os.IsNotExist(plistErr) {
 		return plistErr
 	}
+	inputPath := filepath.Join(root, macInputJobKey)
+	input, inputErr := os.Lstat(filepath.Join(root, macInputProgram))
+	if inputErr != nil && !os.IsNotExist(inputErr) {
+		return inputErr
+	}
+	_, agentErr := os.Lstat(inputPath)
+	if agentErr != nil && !os.IsNotExist(agentErr) {
+		return agentErr
+	}
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	raw, err := os.ReadFile(cachePath)
 	if err != nil {
@@ -989,9 +1031,9 @@ func ensureMacDNSJob(root string) error {
 		}
 		return err
 	}
-	// Fast path: when neither the binary nor its daemon plist exists and launchd.plist
-	// does not reference dev.idroid.dns, leave launchd.plist untouched.
-	if os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
+	// Older installations without either helper need no decoding or rewriting.
+	hasInput := inputErr == nil || agentErr == nil || bytes.Contains(raw, []byte(macInputJobKey))
+	if !hasInput && os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
 		return nil
 	}
 	var doc map[string]any
@@ -1002,15 +1044,19 @@ func ensureMacDNSJob(root string) error {
 	if lds == nil {
 		return nil
 	}
-	mdns, _ := lds[mdnsJobKey].(map[string]any)
-	services, _ := mdns["MachServices"].(map[string]any)
-	if services == nil {
-		return nil
+	inputChanged := false
+	if hasInput {
+		inputChanged, err = syncMacInputJob(inputPath, lds, inputErr == nil && input.Mode().IsRegular())
+		if err != nil {
+			return err
+		}
 	}
 
+	mdns, _ := lds[mdnsJobKey].(map[string]any)
+	services, _ := mdns["MachServices"].(map[string]any)
 	changed := false
 	installed := false
-	if binErr == nil {
+	if services != nil && binErr == nil {
 		installed = true
 		job := map[string]any{
 			"Label":            "dev.idroid.dns",
@@ -1025,14 +1071,14 @@ func ensureMacDNSJob(root string) error {
 			lds[dnsJobKey] = job
 			changed = true
 		}
-	} else {
+	} else if services != nil {
 		if lds[dnsJobKey] != nil || services[service] == nil || plistErr == nil {
 			delete(lds, dnsJobKey)
 			services[service] = true
 			changed = true
 		}
 	}
-	if !changed {
+	if !changed && !inputChanged {
 		return nil
 	}
 	pruneMacSystemLibraryTreeState(doc)
@@ -1044,6 +1090,9 @@ func ensureMacDNSJob(root string) error {
 		return err
 	}
 	_ = os.Chmod(cachePath, 0o444)
+	if !changed {
+		return nil
+	}
 
 	ldDir := filepath.Join(root, "System/Library/LaunchDaemons")
 	if info, err := os.Stat(ldDir); err == nil && info.IsDir() {

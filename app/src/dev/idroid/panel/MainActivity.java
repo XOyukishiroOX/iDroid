@@ -202,7 +202,7 @@ public final class MainActivity extends Activity {
     }
 
     private MacControls newMacControls() {
-        MacControls controls = new MacControls(this, () -> link);
+        MacControls controls = new MacControls(this, () -> link, () -> GuestClipboard.macMenu(this));
         if (macExternal != null) controls.setOnExternalToggle(macExternal::toggle);
         controls.setOnBarChange(() -> syncPerformanceOverlay(isInPictureInPictureMode()));
         return controls;

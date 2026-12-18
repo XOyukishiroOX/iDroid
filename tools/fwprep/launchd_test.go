@@ -2457,6 +2457,80 @@ func TestRefreshMacLoginHint(t *testing.T) {
 	})
 }
 
+func TestMacInputJob(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	agent := filepath.Join(root, macInputJobKey)
+	bin := filepath.Join(root, macInputProgram)
+	for _, path := range []string{cache, agent, bin} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// No mDNSResponder here. A macOS-only build can carry just the input agent.
+	original := map[string]any{"LaunchDaemons": map[string]any{"other": map[string]any{"Label": "other"}}}
+	if err := writePlist(cache, original); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want bool) {
+		t.Helper()
+		if err := ensureMacGuestJobs(root); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		jobs := doc["LaunchDaemons"].(map[string]any)
+		job, present := jobs[macInputJobKey].(map[string]any)
+		if present != want || jobs["other"] == nil {
+			t.Fatalf("unexpected cached jobs: %#v", jobs)
+		}
+		b, err := os.ReadFile(agent)
+		if !want {
+			if !os.IsNotExist(err) {
+				t.Fatalf("stale agent: %v", err)
+			}
+			return
+		}
+		var onDisk map[string]any
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := plist.Unmarshal(b, &onDisk); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(job, onDisk) || job["RunAtLoad"] != true || job["UserName"] != nil ||
+			job["LimitLoadToSessionType"] != "Aqua" || macJobProgram(job) != macInputProgram {
+			t.Fatalf("wrong user agent: cached %#v, on disk %#v", job, onDisk)
+		}
+	}
+	check(false)
+	if err := os.WriteFile(bin, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	before, err := os.Stat(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(agent); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if after, err := os.Stat(cache); err != nil || !os.SameFile(before, after) {
+		t.Fatal("repairing only the agent should not rewrite the cache")
+	}
+	if err := os.Remove(bin); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
+
 func TestEnsureMacDNSJob(t *testing.T) {
 	root := t.TempDir()
 	for _, rel := range []string{
