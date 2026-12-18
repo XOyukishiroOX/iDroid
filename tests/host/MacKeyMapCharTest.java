@@ -104,6 +104,10 @@ public final class MacKeyMapCharTest {
         expectNone('\uDE00');
         expectNone('\u0000');
 
+        check(MacKeyMap.canTypeShortcut("a") && MacKeyMap.canTypeShortcut("\t"), "single key shortcut");
+        for (String input : new String[]{"", "aя", "я", "中", "ab", new String(new char[257]).replace('\0', 'a')}) {
+            check(!MacKeyMap.canTypeShortcut(input), "no layout conversion or unpaced modifier commits");
+        }
         hex('中', "4e2d");
         hex('Я', "042f");
         check(MacKeyMap.canTypeText("中文 A\tB\r\n"), "accept ordinary mixed text");

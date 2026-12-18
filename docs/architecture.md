@@ -226,6 +226,8 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   emoji. If a commit includes one, the panel rejects the entire commit before
   sending any keys and suggests using **Clipboard** instead.
   The clipboard is left alone. Up to 256 characters can be queued at a time.
+  With a modifier down the panel only accepts one mapped ASCII key as a shortcut.
+  Release modifiers before committing composed text.
   Closing the keyboard restores the previous layout. A manual layout change or loss of
   focus cancels pending text. The regular keyboard remains available without the agent.
 - **Mac shortcuts.** Tap **⌘** to show editing actions such as Select All, Copy, Undo

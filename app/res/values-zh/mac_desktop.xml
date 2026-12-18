@@ -10,6 +10,7 @@
     <string name="mac_shortcut_full_screen">全屏</string>
     <string name="mac_unicode_input">用 Android 输入法打字。Mac 会临时切换到“Unicode 十六进制输入法”。</string>
     <string name="mac_unicode_unavailable">暂时无法使用 Unicode 输入，请登录 Mac 后重试。</string>
+    <string name="mac_unicode_modifier">未发送文字。请先松开修饰键，再输入文字。</string>
     <string name="mac_unicode_unsupported">这段文字含有不支持的字符，整段均未发送。请用“剪贴板”将文字复制到 Mac。</string>
     <string name="mac_unicode_retry">文字未发送。请等上一段输入完成后重试，每次最多 256 个字符。</string>
     <string name="mac_desktop_title">电脑桌面模式</string>

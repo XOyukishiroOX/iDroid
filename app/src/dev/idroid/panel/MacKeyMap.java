@@ -69,6 +69,12 @@ final class MacKeyMap {
                 (Character.isBmpCodePoint(c) && !Character.isSurrogate((char) c) && !Character.isISOControl(c));
     }
 
+    // Unicode Hex Input has US key positions. Layout-specific keys (e.g.
+    // Cyrillic) and multi-character IME commits are never a single shortcut.
+    static boolean canTypeShortcut(CharSequence text) {
+        return text.length() == 1 && text.charAt(0) < 128 && charKey(text.charAt(0)) != 0;
+    }
+
     static boolean canTypeText(CharSequence text) {
         for (int i = 0; i < text.length(); i++)
             if (!canType(text.charAt(i))) return false;

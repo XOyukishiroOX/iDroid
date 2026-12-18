@@ -10,6 +10,7 @@
     <string name="mac_shortcut_full_screen">Full Screen</string>
     <string name="mac_unicode_input">Type with the Android input method. Temporarily use Unicode Hex Input on the Mac.</string>
     <string name="mac_unicode_unavailable">Unicode input is unavailable. Sign in to the Mac and try again.</string>
+    <string name="mac_unicode_modifier">Nothing sent. Release the modifier keys before entering text.</string>
     <string name="mac_unicode_unsupported">Nothing sent. This text contains unsupported characters. Use Clipboard to copy it to the Mac.</string>
     <string name="mac_unicode_retry">Text not sent. Wait for typing to finish, then try up to 256 characters at a time.</string>
     <string name="mac_desktop_title">Desktop on a computer</string>

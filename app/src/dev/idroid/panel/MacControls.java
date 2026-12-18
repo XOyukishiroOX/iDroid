@@ -705,12 +705,9 @@ final class MacControls extends FrameLayout {
                 Toast.makeText(getContext(), R.string.mac_unicode_retry, Toast.LENGTH_SHORT).show();
                 return false;
             }
-            // A modifier routes the commit through the shortcut key map.
-            for (int i = 0; i < text.length(); i++) {
-                if (MacKeyMap.charKey(text.charAt(i)) == 0) {
-                    Toast.makeText(getContext(), R.string.mac_unicode_unsupported, Toast.LENGTH_LONG).show();
-                    return false;
-                }
+            if (!MacKeyMap.canTypeShortcut(text)) {
+                Toast.makeText(getContext(), R.string.mac_unicode_modifier, Toast.LENGTH_LONG).show();
+                return false;
             }
         }
         for (int i = 0; i < text.length(); i++) typeChar(text.charAt(i));
