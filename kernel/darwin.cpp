@@ -402,7 +402,8 @@ bool is_macos_sealed_fd(int fd) {
 }
 
 int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
-                     uint32_t* document, bool finish) {
+                     uint32_t* document, bool finish, bool* readable) {
+  if (readable) *readable = true;
   *flags = 0;
   if (document) *document = 0;
   char fd_buf[4096], proc[32];
@@ -444,6 +445,8 @@ int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags
     if (bytes < 0) return err(errno);
     for (const char* key = names; key < names + bytes; key += strlen(key) + 1)
       if (!strcmp(key, kFlagsAttr)) return EACCES_;
+    // Absence permits a move or unlink, but a new record would be unreadable.
+    if (readable) *readable = false;
     return 0;
   }
   if (n < 0) return errno == ENODATA ? 0 : err(errno);
@@ -466,7 +469,7 @@ int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags
     if (fd < 0) {
       int pin = open(host_path, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW));
       if (pin < 0) return err(errno);
-      int e = read_guest_flags(nullptr, pin, true, flags, document, finish);
+      int e = read_guest_flags(nullptr, pin, true, flags, document, finish, readable);
       close(pin);
       return e;
     }

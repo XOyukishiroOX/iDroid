@@ -475,8 +475,8 @@ constexpr uint32_t kCmnExtRelPath = 0x4, kCmnExtNoFirmlinkPath = 0x20,
 
 // The caller holds the inode stripe. Older Data trees may already have
 // UF_TRACKED set without an ID. Allocate once, even on the first lookup.
-int document_flags(int fd, uint32_t* flags, uint32_t* id, bool finish = false) {
-  if (int e = d::read_guest_flags(nullptr, fd, true, flags, id, finish)) return e;
+int document_flags(int fd, uint32_t* flags, uint32_t* id, bool finish = false, bool* readable = nullptr) {
+  if (int e = d::read_guest_flags(nullptr, fd, true, flags, id, finish, readable)) return e;
   if (!(*flags & d::UF_TRACKED_) || *id) return 0;
   char file[32];
   path::format_proc_self_fd(file, sizeof file, fd);
@@ -906,6 +906,7 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
     char proc[32];
     struct stat st;
     uint32_t flags = 0, id = 0;
+    bool readable = false;
     explicit File(const char* path) : fd(open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC)) {
       if (fd >= 0) path::format_proc_self_fd(proc, sizeof proc, fd);
     }
@@ -915,7 +916,7 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
       struct stat now;
       return !lstat(path, &now) && now.st_ino == st.st_ino && now.st_dev == st.st_dev;
     }
-    int read() { return document_flags(fd, &flags, &id, true); }
+    int read() { return document_flags(fd, &flags, &id, true, &readable); }
     int stage(uint32_t next) const { return d::stage_guest_flags(proc, flags, id, next); }
     void finish() {
       // Compaction is optional once the syscall decided which pair is
@@ -942,6 +943,8 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
   if (!source || !target || (flags & 1u) || src.st.st_ino == dst.st.st_ino ||
       volume_dev(from) != volume_dev(to) || (!dst.id && !swap) || src.id == dst.id) return perform();
   if (!src.at(from) || !dst.at(to)) return Sys::fail(d::EAGAIN_);
+  // Both sides must be able to recover a staged record, even if the second write fails.
+  if (!src.readable || !dst.readable) return Sys::fail(d::EACCES_);
 
   if (int e = src.stage(dst.id)) return Sys::fail(e);
   int e = dst.stage(swap ? src.id : 0);

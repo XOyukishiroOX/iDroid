@@ -134,6 +134,31 @@ static void save_checks(const std::string& dir) {
   check(src >= 0 && dst >= 0 && !darwin::set_guest_flags(nullptr, dst, darwin::UF_TRACKED_),
         "prepare a tracked destination and untracked replacement");
   uint32_t original = id(dst);
+  if (geteuid() != 0) {
+    const auto temp = dir + "/write-only", moved = dir + "/renamed";
+    const auto saved = dir + "/tracked";
+    int tracked = open(saved.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    check(tracked >= 0 && !darwin::set_guest_flags(nullptr, tracked, darwin::UF_TRACKED_),
+          "prepare the tracked document for the write-only save");
+    uint32_t saved_id = id(tracked);
+    mask = umask(0444);
+    int replacement = open(temp.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    umask(mask);
+    check(replacement >= 0 && !trap::rename_files(temp.c_str(), moved.c_str(), 0).err &&
+              at(replacement, moved), "move a write-only file without staging metadata");
+    fail_write = 1;
+    auto exchange = trap::rename_files(saved.c_str(), moved.c_str(), 2);
+    check(exchange.err == darwin::EACCES_ && fail_write == 1 && at(tracked, saved) && at(replacement, moved),
+          "check both exchange participants before writing either record");
+    fail_write = 0;
+    auto save = trap::rename_files(moved.c_str(), saved.c_str(), 0);
+    check(save.err == darwin::EACCES_ && at(replacement, moved) && at(tracked, saved) && saved_id &&
+              id(tracked) == saved_id,
+          "reject a write-only replacement and preserve the tracked document");
+    check(!trap::unlink_file(moved.c_str()).err, "the rejected replacement can still be removed");
+    close(replacement);
+    close(tracked);
+  }
   for (int read : {1, 2}) {
     fail_read = read;
     auto result = trap::rename_files(a.c_str(), b.c_str(), 0);

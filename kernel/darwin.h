@@ -113,7 +113,7 @@ int compare_guest_flags(const char* file, uint32_t uid, uint32_t owner, uint32_t
                         uint32_t desired, uint32_t* actual);
 int stage_guest_flags(const char* proc, uint32_t flags, uint32_t id, uint32_t next);
 int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
-                     uint32_t* document, bool finish = false);
+                     uint32_t* document, bool finish = false, bool* readable = nullptr);
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true, uint32_t* document = nullptr);
 // The creation time (setattrlist ATTR_CMN_CRTIME), persisted in user.idroid.crtime: Linux
 // keeps no settable birth time. Safari's SandboxBroker stamps a download bundle's creation
