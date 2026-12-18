@@ -1273,7 +1273,7 @@ Sys quarantine_attr(int held, bool write, const QuarantineFileArgs& a) {
   constexpr char name[] = "user.com.apple.quarantine";
   char buf[384] = "q/";
   if (write) {
-    if (d::is_macos_sealed_host_path(hp)) return Sys::fail(d::EROFS_);
+    if (d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
     if (a.size <= 3 || a.size > sizeof buf) return Sys::fail(d::EINVAL_);
     if (!copy_in(buf, a.data, a.size)) return Sys::fail(d::EFAULT_);
     if (memcmp(buf, "q/", 2) || memchr(buf, 0, a.size) != buf + a.size - 1)
