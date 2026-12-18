@@ -89,13 +89,11 @@ final class MacApps {
                 .setMessage(a.getString(R.string.mac_dmg_working, name)).show();
         File tool = new File(a.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
         File home = Device.MAC.home(a);
-        new Thread(() -> {
+        Installer.enqueue(() -> {
             int result;
             try {
-                // The same worker serializes system deletion with extraction.
-                result = Installer.between(() -> unpack(tool, home, name));
-            } catch (Exception e) {
-                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+                result = unpack(tool, home, name);
+            } catch (RuntimeException e) {
                 result = R.string.mac_dmg_failed;
             } finally {
                 busy.set(false);
@@ -114,7 +112,7 @@ final class MacApps {
                 progress.dismiss();
                 message(a, R.string.mac_dmg, body);
             });
-        }, "mac-dmg").start();
+        });
     }
 
     static int unpack(File tool, File home, String name) {

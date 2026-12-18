@@ -59,11 +59,18 @@ final class Installer {
      * root again.
      */
     private static void run(File home, Runnable task) {
+        enqueue(() -> {
+            if (new File(home, "root/sbin/launchd").exists()) task.run();
+            else Log.w(TAG, "IPA work for " + home + " dropped: its system is deleted");
+        });
+    }
+
+    /** Count queued and running work so both system deletion guards can respond immediately. */
+    static void enqueue(Runnable task) {
         pending.incrementAndGet();
         worker.execute(() -> {
             try {
-                if (new File(home, "root/sbin/launchd").exists()) task.run();
-                else Log.w(TAG, "IPA work for " + home + " dropped: its system is deleted");
+                task.run();
             } finally {
                 pending.decrementAndGet();
             }
