@@ -2192,12 +2192,13 @@ struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
 struct {
   bool down[2];
-  bool moved, two_finger, dragging;
+  bool moved, two_finger, tap_drag, dragging, scrolling;
   int source;
   float start_x, start_y, last_x[2], last_y[2];
+  double scroll_x, scroll_y;
   uint64_t down_ns, last_tap_ns;
 } g_trackpad{};
-constexpr uint32_t kPointerButtonCount = 3;  // IDPT: left, right, middle
+constexpr uint32_t kPointerButtonCount = 5;  // IDPT: left, right, middle, back, forward
 constexpr uint32_t kPointerButtonMask = (1u << kPointerButtonCount) - 1;
 struct PointerButtons { int source; uint32_t mask; };
 std::vector<PointerButtons> g_pointer_buttons;  // only connections holding physical buttons
@@ -2570,13 +2571,13 @@ struct HidScrollEventData {  // IOHIDScrollEventData, 28 bytes
 };
 static_assert(sizeof(HidScrollEventData) == 28);
 
-void wheel_from_host(HidService& d, float dy, float dx = 0.f) {
+void wheel_from_host(HidService& d, float dy, float dx, uint64_t time_ns = 0) {
   if (!(dy > -4096.f && dy < 4096.f) || !(dx > -4096.f && dx < 4096.f)) return;
   struct {
     HidEventHeader h;
     HidScrollEventData e;
   } __attribute__((packed)) q{};
-  q.h.timestamp = mach_time_of(d.input_time, 0);
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
@@ -2955,16 +2956,17 @@ void input_from_host(const hostlink::Input& in) {
       const uint64_t when = in.time_ns ? in.time_ns : now_ns();
       if (in.b == 0) {  // finger down
         if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
-          bool drag = (fi == 0 && g_trackpad.source == in.source && g_trackpad.last_tap_ns &&
-                       when > g_trackpad.last_tap_ns && when - g_trackpad.last_tap_ns < 300'000'000ULL);
+          // The first contact of a scroll can look like the second tap of
+          // a drag. Wait for motion before pressing the primary button.
+          g_trackpad.tap_drag = fi == 0 && g_trackpad.source == in.source && g_trackpad.last_tap_ns &&
+                                when > g_trackpad.last_tap_ns && when - g_trackpad.last_tap_ns < 300'000'000ULL;
           g_trackpad.down_ns = when;
           g_trackpad.source = in.source;
           g_trackpad.moved = false;
           g_trackpad.two_finger = false;
-          g_trackpad.dragging = drag;
+          g_trackpad.dragging = false;
           g_trackpad.start_x = cx;
           g_trackpad.start_y = cy;
-          if (drag) pointer_from_host(*p, 0.0, 0.0, in.time_ns);
         } else if (g_trackpad.source != in.source) {
           return;
         } else {
@@ -2973,6 +2975,8 @@ void input_from_host(const hostlink::Input& in) {
             pointer_from_host(*p, 0.0, 0.0, in.time_ns);
           }
           g_trackpad.two_finger = true;
+          g_trackpad.scrolling = false;
+          g_trackpad.scroll_x = g_trackpad.scroll_y = 0.0;
         }
         g_trackpad.down[fi] = true;
         g_trackpad.last_x[fi] = cx;
@@ -2986,29 +2990,48 @@ void input_from_host(const hostlink::Input& in) {
         g_trackpad.last_y[fi] = cy;
         double dx = 0.0, dy = 0.0;
         rotate_delta(raw_dx, raw_dy, &dx, &dy);
-        if (fi == 0) {
+        if (g_trackpad.two_finger) {
+          // Android sends the contacts separately. Each accounts for half the
+          // displacement of the pair. Ignore the trailing finger after lift.
+          if (!g_trackpad.down[1 - fi]) return;
+          const double sx = g_trackpad.scroll_x += dx * 0.5;
+          const double sy = g_trackpad.scroll_y += dy * 0.5;
+          // Let two fingers settle for a secondary click. Once scrolling,
+          // accumulate subpixel steps instead of losing slow movement.
+          const double slop = g_trackpad.scrolling ? 0.5 : 4.0;
+          if (sx * sx + sy * sy <= slop * slop) return;
+          g_trackpad.moved = g_trackpad.scrolling = true;
+          // The Mac pointer service turns one wheel unit into 40 points in
+          // WebKit. Move the content with the fingers, not the scroll bars.
+          constexpr double kWheelPerPixel = -1.0 / 40.0;
+          wheel_from_host(*p, static_cast<float>(sy * kWheelPerPixel),
+                          static_cast<float>(sx * kWheelPerPixel), in.time_ns);
+          g_trackpad.scroll_x = g_trackpad.scroll_y = 0.0;
+          return;
+        }
+        if (fi == 0 && !g_trackpad.moved) {
           const double tx = static_cast<double>(cx - g_trackpad.start_x) * kPanelWidth;
           const double ty = static_cast<double>(cy - g_trackpad.start_y) * kPanelHeight;
-          if (!g_trackpad.moved && tx * tx + ty * ty > 64.0) {
+          if (tx * tx + ty * ty <= 64.0) {
+            if (g_trackpad.tap_drag) return;
+          } else {
+            // Start a tap-and-drag at the click, including the withheld motion.
+            if (g_trackpad.tap_drag) rotate_delta(tx, ty, &dx, &dy);
             // A title bar can consume tap-and-drag as a double click. Start a
             // single press only when a stationary hold turns into motion.
-            if (!g_trackpad.two_finger && !g_trackpad.dragging && when >= g_trackpad.down_ns &&
-                when - g_trackpad.down_ns >= 350'000'000ULL) {
+            if (g_trackpad.tap_drag ||
+                (when >= g_trackpad.down_ns && when - g_trackpad.down_ns >= 350'000'000ULL)) {
               g_trackpad.dragging = true;
               pointer_from_host(*p, 0.0, 0.0, in.time_ns);
             }
             g_trackpad.moved = true;
           }
         }
-        if (g_trackpad.two_finger) {
-          if (fi == 0 && std::abs(dy) > 0.5) {
-            g_trackpad.moved = true;
-            wheel_from_host(*p, static_cast<float>(dy * 0.12));
-          }
-        } else if (fi == 0 && (dx != 0.0 || dy != 0.0)) {
+        if (fi == 0 && (dx != 0.0 || dy != 0.0)) {
           pointer_from_host(*p, dx * 0.85, dy * 0.85, in.time_ns);
         }
       } else {  // finger up / cancel
+        if (in.b == 3) g_trackpad.moved = true;  // a later up cannot complete a cancelled tap
         g_trackpad.down[fi] = false;
         if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
           const bool tap = (in.b == 2 && !g_trackpad.moved);
