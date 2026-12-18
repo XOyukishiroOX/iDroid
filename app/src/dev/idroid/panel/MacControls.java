@@ -693,15 +693,28 @@ final class MacControls extends FrameLayout {
         if (!MacKeyMap.isModifier(usage)) releaseLatchedModifiers();
     }
 
-    private void typeText(CharSequence text) {
-        if (unicode && latched.size() == 0
-                && pressedKeys.nextSetBit(MacKeyMap.HID_LCTRL) < 0) {
-            PanelLink link = linkSupplier.get();
-            if (link == null || !link.macText(text.toString()))
+    private boolean typeText(CharSequence text) {
+        if (unicode) {
+            if (!MacKeyMap.canTypeText(text)) {
+                Toast.makeText(getContext(), R.string.mac_unicode_unsupported, Toast.LENGTH_LONG).show();
+                return false;
+            }
+            if (latched.size() == 0 && pressedKeys.nextSetBit(MacKeyMap.HID_LCTRL) < 0) {
+                PanelLink link = linkSupplier.get();
+                if (link != null && link.macText(text.toString())) return true;
                 Toast.makeText(getContext(), R.string.mac_unicode_retry, Toast.LENGTH_SHORT).show();
-            return;
+                return false;
+            }
+            // A modifier routes the commit through the shortcut key map.
+            for (int i = 0; i < text.length(); i++) {
+                if (MacKeyMap.charKey(text.charAt(i)) == 0) {
+                    Toast.makeText(getContext(), R.string.mac_unicode_unsupported, Toast.LENGTH_LONG).show();
+                    return false;
+                }
+            }
         }
         for (int i = 0; i < text.length(); i++) typeChar(text.charAt(i));
+        return true;
     }
 
     private void typeChar(char c) {
@@ -788,18 +801,18 @@ final class MacControls extends FrameLayout {
                 @Override
                 public boolean commitText(CharSequence text, int newCursorPosition) {
                     if (!active()) return false;
+                    boolean sent = text == null || text.length() == 0 || typeText(text);
                     if (composing) getEditable().clear();
-                    if (text != null && text.length() > 0) typeText(text);
-                    return true;
+                    return sent;
                 }
 
                 @Override
                 public boolean finishComposingText() {
                     if (!composing) return super.finishComposingText();
                     Editable draft = getEditable();
-                    if (active() && draft.length() > 0) typeText(draft.toString());
+                    boolean sent = !active() || draft.length() == 0 || typeText(draft.toString());
                     draft.clear();
-                    return super.finishComposingText();
+                    return super.finishComposingText() && sent;
                 }
 
                 @Override

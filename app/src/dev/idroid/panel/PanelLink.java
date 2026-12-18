@@ -236,16 +236,13 @@ final class PanelLink {
     /** A complete IME commit or nothing. Never split the chord for a code point. */
     boolean macText(String text) {
         // CRLF is one line break. Check the queue limit after normalizing it.
-        if (text.length() > 512) return false;
+        if (text.length() > 512 || !MacKeyMap.canTypeText(text)) return false;
         text = text.replace("\r\n", "\n");
         synchronized (queueLock) {
             if (!running || socket == null) return false;
-            if (text.codePointCount(0, text.length()) > 256 - outbox.textPending()) return false;
-            for (int i = 0; i < text.length();) {
-                int c = text.codePointAt(i);
-                i += Character.charCount(c);
-                int[] keys = MacKeyMap.textKeys(c);
-                if (keys == null) continue;
+            if (text.length() > 256 - outbox.textPending()) return false;
+            for (int i = 0; i < text.length(); i++) {
+                int[] keys = MacKeyMap.textKeys(text.charAt(i));
                 ByteBuffer packet = ByteBuffer.allocate(keys.length * 20).order(ByteOrder.LITTLE_ENDIAN);
                 for (int k : keys)
                     packet.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(Math.abs(k)).putInt(k > 0 ? 1 : 0).putInt(0);

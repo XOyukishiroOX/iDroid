@@ -221,7 +221,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   on the Mac key bar to compose text with Android's keyboard. The Aqua agent selects the
   built-in Unicode Hex Input layout while the panel holds a local socket open. The panel
   sends committed text over the normal HID link with one Option chord per printable
-  Unicode scalar. Tabs and line breaks use the actual Tab and Return keys.
+  character in the Basic Multilingual Plane. Tabs and line breaks use the actual
+  Tab and Return keys. Terminal can lose supplementary characters such as many
+  emoji. If a commit includes one, the panel rejects the entire commit before
+  sending any keys and suggests using **Clipboard** instead.
   The clipboard is left alone. Up to 256 characters can be queued at a time.
   Closing the keyboard restores the previous layout. A manual layout change or loss of
   focus cancels pending text. The regular keyboard remains available without the agent.

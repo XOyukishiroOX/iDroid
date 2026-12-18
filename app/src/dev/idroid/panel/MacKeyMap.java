@@ -62,27 +62,32 @@ final class MacKeyMap {
         return usage >= HID_LCTRL && usage <= HID_RGUI;
     }
 
-    // WebKit can apply a normal key out of order with text from an input
-    // source. Use the same path for all printable text, including ASCII.
-    // Keep both units of a supplementary scalar under the same Option.
-    // Positive usages are presses, negative ones releases.
+    // Terminal can consume the UTF-16 halves of a supplementary character
+    // separately and silently drop them. Validate the entire commit first.
+    private static boolean canType(int c) {
+        return c == '\r' || c == '\n' || c == '\t' ||
+                (Character.isBmpCodePoint(c) && !Character.isSurrogate((char) c) && !Character.isISOControl(c));
+    }
+
+    static boolean canTypeText(CharSequence text) {
+        for (int i = 0; i < text.length(); i++)
+            if (!canType(text.charAt(i))) return false;
+        return true;
+    }
+
+    // Use the same path for all printable BMP characters to keep WebKit
+    // selection changes ordered. Positive usages are presses, negative releases.
     static int[] textKeys(int c) {
-        if (!Character.isValidCodePoint(c) || (c >= 0xd800 && c <= 0xdfff)) return null;
-        // Terminal can treat subsequent hex digits as individual control
-        // characters after a literal U+000A or U+0009. Use real keys here.
+        if (!canType(c)) return null;
         if (c == '\n' || c == '\r') return new int[]{HID_RETURN, -HID_RETURN};
         if (c == '\t') return new int[]{HID_TAB, -HID_TAB};
-        if (Character.isISOControl(c)) return null;
-        char[] units = Character.toChars(c);
-        int[] keys = new int[2 + 8 * units.length];
+        int[] keys = new int[10];
         int i = 0;
         keys[i++] = HID_LALT;
-        for (char unit : units) {
-            for (int shift = 12; shift >= 0; shift -= 4) {
-                int usage = charKey(Character.forDigit((unit >>> shift) & 15, 16));
-                keys[i++] = usage;
-                keys[i++] = -usage;
-            }
+        for (int shift = 12; shift >= 0; shift -= 4) {
+            int usage = charKey(Character.forDigit((c >>> shift) & 15, 16));
+            keys[i++] = usage;
+            keys[i++] = -usage;
         }
         keys[i] = -HID_LALT;
         return keys;

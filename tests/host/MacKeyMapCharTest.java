@@ -106,7 +106,11 @@ public final class MacKeyMapCharTest {
 
         hex('中', "4e2d");
         hex('Я', "042f");
-        hex(0x1f603, "d83dde03");
+        check(MacKeyMap.canTypeText("中文 A\tB\r\n"), "accept ordinary mixed text");
+        for (String input : new String[]{"A😃B", "前𠮷后", "abc𝄞", "\uD800", "a\uDC00", "x\u001by"}) {
+            check(!MacKeyMap.canTypeText(input), "reject the entire unsupported commit");
+        }
+        check(MacKeyMap.textKeys(0x1f603) == null, "never type half a supplementary character");
         check(MacKeyMap.textKeys(0xd83d) == null && MacKeyMap.textKeys(0xde03) == null,
                 "ignore broken surrogate pairs");
         hex('!', "0021");
