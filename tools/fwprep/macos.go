@@ -564,6 +564,9 @@ var macCoreDaemons = map[string]bool{
 // KeepAlive/LaunchEvents, and launchd spawns them on demand through MachServices.
 // Keep airportd on demand too. Even with only Ethernet, reopening Wi-Fi in System
 // Settings waits synchronously for CoreWLAN's isNetworkServiceEnabled reply.
+// Keep softwareupdated on demand as well. With only mobile.softwareupdated,
+// Safari repeatedly fails to connect to com.apple.softwareupdated and logs
+// each failed scan to install.log even while showing a static local page.
 // Telemetry (analyticsd, SubmitDiagInfo, replayd) stays cut: the pane does not wait for it.
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
@@ -575,7 +578,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.osanalytics.osanalyticshelper":    true,
 	"com.apple.systemstats.daily":                true,
 	"com.apple.systemstats.analysis":             true,
-	"com.apple.softwareupdated":                  true,
 	"com.apple.mobileassetd":                     true,
 	"com.apple.wifid":                            true,
 	"com.apple.wifiFirmwareLoader":               true,
@@ -693,6 +695,11 @@ var macCoreAgents = map[string]bool{
 // com.apple.chronod is deliberately absent: it is required by WidgetKit and lives in
 // macCoreAgents above.
 var macDisabledAgents = map[string]bool{
+	// On macOS 27.2.1, siriactionsd exits with status 1 during WFSandboxEnter
+	// before it can serve VoiceShortcuts. Publishing the on-demand endpoint
+	// makes launchd retry every 10 s and AppKit wait 3 s for Services on a
+	// Finder reveal. Keep this Mac-only until its sandbox is supported.
+	"com.apple.siriactionsd":                                 true,
 	"dev.idroid.macos.desktop":                               true,
 	"com.apple.Siri":                                         true,
 	"com.apple.Siri.agent":                                   true,
@@ -790,7 +797,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-8\n"
+const macLaunchdPruneVersion = "mac-10\n"
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.

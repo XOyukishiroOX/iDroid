@@ -1683,10 +1683,16 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 
 // TestRefreshMacLaunchdPrunesOnce verifies that `fwprep job` re-prunes an older macOS root
 // from its .orig backup under Android's umask 0077, strips newly disabled daemons/agents
-// (including daemon-side PowerUIAgent, replayd, and axassetsd), restores airportd on demand,
+// (including daemon-side PowerUIAgent, replayd, and axassetsd), restores on-demand services,
 // removes legacy desktop backdrop helper files and jobs, stamps .launchd.pruned, and skips
 // subsequent runs once current.
 func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
+	for _, previous := range []string{"mac-7", "mac-8", "mac-9"} {
+		t.Run(previous, func(t *testing.T) { checkMacLaunchdUpgrade(t, previous) })
+	}
+}
+
+func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	root := t.TempDir()
 	for _, rel := range []string{
 		"System/Library/CoreServices",
@@ -1730,6 +1736,11 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 				"Label": "com.apple.powerd", "KeepAlive": true,
 				"MachServices": map[string]any{"com.apple.PowerManagement.control": true},
 			},
+			"/System/Library/LaunchDaemons/com.apple.softwareupdated.plist": map[string]any{
+				"Label": "com.apple.softwareupdated", "UserName": "_softwareupdate",
+				"MachServices": map[string]any{"com.apple.softwareupdated": true},
+				"LaunchEvents": map[string]any{"com.apple.xpc.activity": map[string]any{"scan": true}},
+			},
 			"/System/Library/LaunchDaemons/com.apple.airportd.plist": map[string]any{
 				"Label": "com.apple.airportd", "KeepAlive": true,
 				"LaunchEvents": map[string]any{"com.apple.iokit.matching": map[string]any{}},
@@ -1744,6 +1755,9 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 			"/System/Library/LaunchAgents/com.apple.replayd.plist": map[string]any{
 				"Label": "com.apple.replayd", "MachServices": map[string]any{"com.apple.replayd": true},
 			},
+			"/System/Library/LaunchAgents/com.apple.siriactionsd.plist": map[string]any{
+				"Label": "com.apple.siriactionsd", "MachServices": map[string]any{"com.apple.siri.VoiceShortcuts.xpc": true},
+			},
 			"/System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist": map[string]any{
 				"Label": "com.apple.accessibility.axassetsd", "MachServices": map[string]any{"com.apple.axassetsd": true},
 			},
@@ -1754,20 +1768,29 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 	}
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	const airportPath = "/System/Library/LaunchDaemons/com.apple.airportd.plist"
+	const updateKey = "/System/Library/LaunchDaemons/com.apple.softwareupdated.plist"
 	if err := writePlist(cachePath+".orig", origCache); err != nil {
 		t.Fatal(err)
 	}
-	// The previous boot pruned airportd from the live cache and directory.
-	delete(origCache["LaunchDaemons"].(map[string]any), airportPath)
+	// mac-8 retained airportd. Development roots stamped mac-9 retained
+	// softwareupdated but predated the airportd change. mac-7 kept neither.
+	jobs := origCache["LaunchDaemons"].(map[string]any)
+	if previous != "mac-8" {
+		delete(jobs, airportPath)
+	}
+	if previous != "mac-9" {
+		delete(jobs, updateKey)
+	}
 	if err := writePlist(cachePath, origCache); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned"), []byte("mac-7\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned"), []byte(previous+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for name, job := range map[string]map[string]any{
 		"com.apple.Finder.plist":                  {"Label": "com.apple.Finder", "RunAtLoad": true},
 		"com.apple.replayd.plist":                 {"Label": "com.apple.replayd"},
+		"com.apple.siriactionsd.plist":            {"Label": "com.apple.siriactionsd"},
 		"com.apple.accessibility.axassetsd.plist": {"Label": "com.apple.accessibility.axassetsd"},
 		"dev.idroid.macos.desktop.plist":          {"Label": "dev.idroid.macos.desktop", "KeepAlive": true},
 	} {
@@ -1872,6 +1895,7 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 	for _, removed := range []string{
 		"/System/Library/LaunchDaemons/com.apple.PowerUIAgent.plist",
 		"/System/Library/LaunchAgents/com.apple.replayd.plist",
+		"/System/Library/LaunchAgents/com.apple.siriactionsd.plist",
 		"/System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist",
 		"/System/Library/LaunchAgents/dev.idroid.macos.desktop.plist",
 	} {
@@ -1888,6 +1912,17 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 	} else if _, hasKeepAlive := pd["KeepAlive"]; hasKeepAlive {
 		t.Error("expected KeepAlive stripped from com.apple.powerd (on-demand via MachServices)")
 	}
+	update, _ := lds[updateKey].(map[string]any)
+	updateServices, _ := update["MachServices"].(map[string]any)
+	if updateServices["com.apple.softwareupdated"] != true || update["UserName"] != "_softwareupdate" {
+		t.Error("Safari needs the Mac update service on demand under its original account")
+	}
+	if update["LaunchEvents"] != nil || update["RunAtLoad"] != nil || update["KeepAlive"] != nil {
+		t.Error("softwareupdated must not run periodically or at boot")
+	}
+	if _, err := os.Stat(filepath.Join(root, updateKey)); err != nil {
+		t.Errorf("Mac update service plist was not restored: %v", err)
+	}
 	if lds["/System/Library/LaunchAgents/com.apple.Finder.plist"] == nil {
 		t.Error("Finder was unexpectedly removed")
 	}
@@ -1898,6 +1933,7 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 		"Library/Application Support/iDroid/wallpaper.jpg",
 		"Library/Application Support/iDroid",
 		"System/Library/LaunchAgents/com.apple.replayd.plist",
+		"System/Library/LaunchAgents/com.apple.siriactionsd.plist",
 		"Library/Apple/System/Library/LaunchDaemons/com.apple.usbmuxd.plist",
 	} {
 		if _, err := os.Stat(filepath.Join(root, removed)); !os.IsNotExist(err) {
