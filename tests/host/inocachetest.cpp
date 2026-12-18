@@ -6,6 +6,7 @@
 //   scripts/test-host.sh
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <string>
 
+#include "../../kernel/darwin.h"
 #include "../../kernel/path.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/trap.h"
@@ -422,6 +424,84 @@ int main() {
                                 sizeof out, "/private/var/missing/old.txt") &&
               !strcmp(out, "/private/var/tmp/fallback.txt"),
           "missing hinted parent preserves the ordinary fallback");
+  }
+  // 9. File references retained by a Mac application survive the kernel cache.
+  // A large Resources directory must not hide the next bundle's executable.
+  path::set_root(root3);
+  constexpr int32_t kSystem = 0x1000001, kData = 0x1000002, kPreboot = 0x1000003;
+  const char* download = "/Users/darwin/Downloads/Books/note.txt";
+  const char* editor = "/System/Applications/Utilities/Editor.app";
+  const char* browser = "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Browser.app";
+  const char* preboot = "/System/Volumes/Preboot";
+  const std::string service = std::string(preboot) +
+      "/Cryptexes/App/System/Library/CoreServices/Web.app/Contents/MacOS/Web";
+  const std::string deep = std::string(preboot) +
+      "/Cryptexes/OS/System/Library/Frameworks/Media.framework/Versions/A/Resources/en.lproj/Info.strings";
+  const char* extra = "/System/Applications/Extra.app/Contents/Resources/strings.txt";
+  bool mac_ok = mkdir_p(root3_s + "/Users/darwin/Downloads/Books") && touch(root3_s + download) &&
+                mkdir_p(root3_s + editor + "/Contents/MacOS") &&
+                touch(root3_s + editor + "/Contents/MacOS/Editor") &&
+                mkdir_p(root3_s + browser + "/Contents/MacOS") &&
+                touch(root3_s + browser + "/Contents/MacOS/Browser") &&
+                mkdir_p(root3_s + service.substr(0, service.rfind('/'))) && touch(root3_s + service) &&
+                mkdir_p(root3_s + deep.substr(0, deep.rfind('/'))) && touch(root3_s + deep) &&
+                !symlink((root3_s + "/Users/darwin/Downloads").c_str(), (root3_s + preboot + "/link").c_str()) &&
+                mkdir_p(root3_s + "/System/Applications/Extra.app/Contents/Resources") &&
+                touch(root3_s + extra);
+  check(mac_ok, "created Mac downloads, app and cryptex fixtures");
+  if (mac_ok) {
+    auto recover = [&](int32_t fsid, const std::string& guest) {
+      struct stat st{};
+      return lstat((root3_s + guest).c_str(), &st) == 0 &&
+             trap::find_inode_path(fsid, st.st_ino, out, sizeof out) && guest == out;
+    };
+    check(!recover(kSystem, download), "Mac home is not an iOS search root");
+    darwin::g_macos_ssv = true;
+    check(recover(kData, download) && !recover(kSystem, download), "cold Mac Downloads bookmark on Data only");
+    check(trap::volume_dev((root3_s + "/private/var/folders").c_str()) == kData &&
+              trap::volume_dev((root3_s + "/Users2").c_str()) == kSystem &&
+              trap::volume_dev((root3_s + "/System/Library").c_str()) == kSystem,
+          "temporary files share the document volume, lookalikes and system paths do not");
+    check(recover(kSystem, editor) && recover(kSystem, std::string(editor) + "/Contents/MacOS/Editor"),
+          "cold references to a Mac utility and its executable");
+    // Allow the root directory to open, but not its children. An interrupted
+    // scan must not poison the shared index for a caller with more descriptors.
+    auto limited_child = [&](bool expected) {
+      pid_t child = fork();
+      if (child == 0) {
+        int fd = open("/dev/null", O_RDONLY);
+        struct rlimit limit{};
+        if (fd < 0 || getrlimit(RLIMIT_NOFILE, &limit)) _exit(2);
+        close(fd);
+        limit.rlim_cur = static_cast<rlim_t>(fd + 1);
+        if (setrlimit(RLIMIT_NOFILE, &limit)) _exit(2);
+        _exit(recover(kPreboot, deep) == expected ? 0 : 1);
+      }
+      int st;
+      return child > 0 && waitpid(child, &st, 0) == child && WIFEXITED(st) && !WEXITSTATUS(st);
+    };
+    check(limited_child(false), "short of descriptors during a cold Preboot scan");
+    check(recover(kPreboot, browser) && recover(kPreboot, std::string(browser) + "/Contents/MacOS/Browser"),
+          "cold references to an app on the Preboot volume");
+    check(limited_child(true), "the next child can use the complete Preboot index without scanning");
+    check(!recover(kSystem, browser) && !recover(kPreboot, download), "Mac lookup stays on the requested volume");
+    check(!recover(kSystem, extra), "bundle walk skips Resources");
+    check(recover(kPreboot, std::string(preboot) + "/Cryptexes/App/System") && recover(kPreboot, service),
+          "cold Preboot ancestors and apps outside Applications");
+    check(recover(kPreboot, deep), "cold reference deep in an OS cryptex bundle");
+    struct stat target{};
+    check(recover(kPreboot, std::string(preboot) + "/link") &&
+              !lstat((root3_s + download).c_str(), &target) &&
+              !trap::find_inode_path(kPreboot, target.st_ino, out, sizeof out),
+          "the Preboot index names symlinks without following them");
+    struct stat prior{};
+    check(!lstat((root3_s + deep).c_str(), &prior) &&
+              !trap::find_inode_path(kPreboot, prior.st_ino, out, deep.size()),
+          "Preboot lookup rejects a buffer without space for the terminator");
+    check(!rename((root3_s + deep).c_str(), (root3_s + deep + ".old").c_str()) && touch(root3_s + deep) &&
+              !trap::find_inode_path(kPreboot, prior.st_ino, out, sizeof out),
+          "the Preboot index never returns a replacement under a stale name");
+    darwin::g_macos_ssv = false;
   }
   rm_rf(root3_s);
   if (failures) {

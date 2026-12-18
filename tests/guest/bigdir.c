@@ -18,6 +18,28 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+// revisiond opens the root of the document's volume by object ID, before
+// any directory listing could have recorded that ID in the inode cache.
+static int volume_root(void) {
+  struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_FSID | ATTR_CMN_FILEID};
+  struct __attribute__((packed)) { uint32_t len; fsid_t fsid; uint64_t ino; } r;
+  if (getattrlist("/", &al, &r, sizeof r, 0) || r.ino != 2) return 0;
+  fsid_t fs = r.fsid;
+  uint64_t ino = r.ino;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  int fd = syscall(SYS_openbyid_np, &fs, &ino, O_EVTONLY | O_NOFOLLOW | O_NONBLOCK);
+#pragma clang diagnostic pop
+  if (fd < 0) return 0;
+  struct stat st, opened;
+  char path[1024];
+  int ok = !stat("/", &st) && !fstat(fd, &opened) && S_ISDIR(opened.st_mode) &&
+           st.st_dev == opened.st_dev && st.st_ino == r.ino && opened.st_ino == r.ino &&
+           fsgetpath(path, sizeof path, &fs, ino) > 0 && !strcmp(path, "/");
+  close(fd);
+  return ok;
+}
+
 // Resolving one missing bookmark component must not forget the others.
 // Put the target beyond the fallback walk's depth, so only the path learned
 // from getattrlist can answer. The wide directory exercises cache pressure.
@@ -88,6 +110,8 @@ static int renamed_hint(const char* dir) {
 }
 
 int main(void) {
+  int root = volume_root();
+  printf("open volume root by id: %s\n", root ? "found" : "lost");
   const char* dir = "/tmp/bigdir";
   enum { kFiles = 700 };
   removefile(dir, NULL, REMOVEFILE_RECURSIVE);
@@ -138,7 +162,7 @@ int main(void) {
   printf("open by id after rename: %s\n", renamed ? "found" : "lost");
   int rr = removefile(dir, NULL, REMOVEFILE_RECURSIVE);
   printf("removefile: %d, directory %s\n", rr, access(dir, F_OK) == 0 ? "still there" : "gone");
-  printf(total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && renamed && rr == 0
+  printf(root && total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && renamed && rr == 0
              ? "done\n" : "FAILED\n");
   return 0;
 }

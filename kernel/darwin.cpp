@@ -3,6 +3,7 @@
 #include "darwin.h"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <cerrno>
@@ -143,6 +144,7 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
 
 constexpr const char* kOwnerAttr = "user.idroid.owner";
 constexpr const char* kFlagsAttr = "user.idroid.flags";
+constexpr const char* kDocumentAttr = "user.idroid.docid";
 
 // Files on the immutable System volume or /dev default to root:wheel and normally carry no
 // user.idroid.* xattrs. Set-ID firmware files are the exception: extraction records their
@@ -162,11 +164,44 @@ bool is_immutable_system_path(const char* host_path) {
   // /usr/local holds guest-installed programs and tests. Their recorded ownership,
   // modes and flags must remain visible even though the rest of /usr is firmware.
   if (match("/usr/local", 10)) return false;
+  // /Applications is a writable user tree on the Mac, as are the Data and
+  // Hardware volumes mounted below /System. Keep their recorded metadata.
+  if (g_macos_ssv) return is_macos_sealed_guest_path(rel);
   return match("/System", 7) || match("/Applications", 13) || match("/usr", 4) ||
          match("/bin", 4) || match("/sbin", 5);
 }
 
-int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) {
+// An inode can be reused immediately after unlink. A new document must
+// never inherit the old one's revision history. Allocate IDs only when
+// tracking starts, under a lock shared even between independent boots of
+// the same tree. A gap after an interrupted allocation is harmless.
+static int new_document_id(uint32_t* document) {
+  constexpr const char* last = "user.idroid.lastdocid";
+  int root = open(path::root(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
+  if (root < 0) return err(errno);
+  int e = 0;
+  // Avoid waiting indefinitely for a guest that has itself locked "/".
+  for (int tries = 0; flock(root, LOCK_EX | LOCK_NB); ++tries) {
+    if (errno != EWOULDBLOCK || tries == 16) { e = err(errno); break; }
+    usleep(1000);
+  }
+  if (!e) {
+    uint32_t id = 0;
+    ssize_t n = fgetxattr(root, last, &id, sizeof id);
+    if (n < 0 && errno != ENODATA) e = err(errno);
+    else if (n >= 0 && n != sizeof id) e = EIO_;
+    else if (id == UINT32_MAX) e = ENOSPC_;
+    else {
+      ++id;
+      if (fsetxattr(root, last, &id, sizeof id, 0)) e = err(errno);
+      else *document = id;
+    }
+  }
+  close(root);
+  return e;
+}
+
+int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow, uint32_t document) {
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
@@ -174,6 +209,20 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
   // Linux forbids user.* xattrs (EPERM) on anything other than regular files and directories
   // (sockets, FIFOs, symlinks, device nodes).
   if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
+  if (g_macos_ssv && (flags & UF_TRACKED_)) {
+    uint32_t old = 0;
+    get_guest_flags(host_path, fd, follow, &old);
+    if (!document) document = old;
+    if (!document) {
+      if (int e = new_document_id(&document)) return e;
+    }
+    if (old != document) {
+      r = fd >= 0 ? fsetxattr(fd, kDocumentAttr, &document, sizeof document, 0)
+                  : follow ? setxattr(host_path, kDocumentAttr, &document, sizeof document, 0)
+                           : lsetxattr(host_path, kDocumentAttr, &document, sizeof document, 0);
+      if (r) return err(errno);
+    }
+  }
   if (flags == 0) {
     if (fd >= 0) fremovexattr(fd, kFlagsAttr);
     else if (follow) removexattr(host_path, kFlagsAttr);
@@ -192,7 +241,7 @@ constexpr const char* kCrtimeAttr = "user.idroid.crtime";
 }
 
 // Where no creation time is kept: on a macOS guest the sealed System volume only (its
-// /Applications and /System/Volumes/Data are writable), on iOS the immutable trees.
+// /Applications, Data and Hardware are writable), on iOS the immutable trees.
 static bool crtime_never_kept(const char* host_path) {
   return g_macos_ssv ? is_macos_sealed_host_path(host_path) : is_immutable_system_path(host_path);
 }
@@ -282,7 +331,8 @@ bool is_macos_sealed_guest_path(const char* guest_path) {
   auto pfx = [&](const char* s, size_t len) {
     return strncmp(guest_path, s, len) == 0 && (guest_path[len] == 0 || guest_path[len] == '/');
   };
-  return (pfx("/System", 7) && !pfx("/System/Volumes/Data", 20)) ||
+  return (pfx("/System", 7) && !pfx("/System/Volumes/Data", 20) &&
+          !pfx("/System/Volumes/Hardware", 24)) ||
          pfx("/usr", 4) || pfx("/bin", 4) || pfx("/sbin", 5);
 }
 
@@ -305,7 +355,8 @@ bool is_macos_sealed_fd(int fd) {
   return is_macos_sealed_host_path(buf);
 }
 
-uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
+uint32_t get_guest_flags(const char* host_path, int fd, bool follow, uint32_t* document) {
+  if (document) *document = 0;
   char fd_buf[4096];
   const char* p = host_path;
   if (!p && fd >= 0) {
@@ -319,11 +370,28 @@ uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
   }
   if (p && is_macos_sealed_host_path(p)) return 0x00080000u;  // SF_RESTRICTED
   if (p && is_immutable_system_path(p)) return 0;
-  uint32_t flags = 0;
-  ssize_t n = fd >= 0 ? fgetxattr(fd, kFlagsAttr, &flags, 4)
-                      : (follow ? getxattr(host_path, kFlagsAttr, &flags, 4)
-                                : lgetxattr(host_path, kFlagsAttr, &flags, 4));
-  return n == 4 ? flags : 0;
+  auto read_word = [&](const char* key) -> uint32_t {
+    uint32_t word;
+    ssize_t n = fd >= 0 ? fgetxattr(fd, key, &word, sizeof word)
+                        : follow ? getxattr(host_path, key, &word, sizeof word)
+                                 : lgetxattr(host_path, key, &word, sizeof word);
+    // O_PATH pins the inode but cannot read xattrs directly. As for
+    // creation times, never follow a descriptor of a symlink.
+    if (fd >= 0 && n < 0 && errno == EBADF) {
+      struct ::stat st;
+      if (fstat(fd, &st) == 0 && !S_ISLNK(st.st_mode)) {
+        char proc[32];
+        path::format_proc_self_fd(proc, sizeof proc, fd);
+        n = getxattr(proc, key, &word, sizeof word);
+      }
+    }
+    return n == sizeof word ? word : 0;
+  };
+  uint32_t flags = read_word(kFlagsAttr);
+  // An untracked file has no ID, even if it used to have one. Re-enabling
+  // tracking allocates a fresh ID before making the flag visible.
+  if (document && g_macos_ssv && (flags & UF_TRACKED_)) *document = read_word(kDocumentAttr);
+  return flags;
 }
 
 // Without a recorded owner: the mobile user's home is mobile's (501), the rest root's.
