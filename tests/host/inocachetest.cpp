@@ -111,6 +111,15 @@ extern "C" int __wrap_setxattr(const char* path, const char* key, const void* da
 
 static void save_checks(const std::string& dir) {
   const auto a = dir + "/staged", b = dir + "/saved";
+  mode_t mask = umask(0444);
+  int fd = open(a.c_str(), O_CREAT | O_WRONLY | O_EXCL, 0600);
+  umask(mask);
+  struct stat wo;
+  check(fd >= 0 && !fstat(fd, &wo) && (wo.st_mode & 0600) == 0200 && !close(fd),
+        "umask creates a genuinely write-only Mac file");
+  fd = open(a.c_str(), O_WRONLY);
+  check(fd >= 0 && !close(fd) && !trap::unlink_file(a.c_str()).err,
+        "unlink a write-only file without pending metadata");
   int src = open(a.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
   int dst = open(b.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
   auto id = [](int fd) {
@@ -194,8 +203,13 @@ static void save_checks(const std::string& dir) {
   check(!trap::rename_files(a.c_str(), b.c_str(), 0).err && at(dst, b), "return tracked file to saved name");
   original = id(dst);
   src = open(a.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
-  check(src >= 0 && interrupt(0, 2) && !trap::unlink_file(a.c_str()).err && !id(src) &&
-            id(dst) == original, "an open abandoned temporary stays untracked after unlink");
+  check(src >= 0 && interrupt(0, 2), "interrupt a second staged replacement");
+  if (geteuid() != 0) {
+    check(!fchmod(src, 0200) && trap::unlink_file(a.c_str()).err == darwin::EACCES_ &&
+              at(src, a) && !fchmod(src, 0600), "unreadable pending metadata prevents removal");
+  }
+  check(!trap::unlink_file(a.c_str()).err && !id(src) && id(dst) == original,
+        "an open abandoned temporary stays untracked after unlink");
   close(src);
   src = open(a.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
   check(src >= 0 && !darwin::read_guest_flags(nullptr, dst, true, &old_flags, &old_id, true),

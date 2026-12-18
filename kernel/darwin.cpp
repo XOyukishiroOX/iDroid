@@ -435,6 +435,17 @@ int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags
   };
   SaveFlags record;
   ssize_t n = read(kFlagsAttr, &record, sizeof record);
+  if (n < 0 && errno == EACCES && finish && fd >= 0) {
+    // The parent can permit unlink or rename even when umask left the
+    // file write-only. Linux can list the keys without reading values.
+    // Never treat a failed listing or an unreadable save as untracked.
+    char names[4096];
+    ssize_t bytes = listxattr(proc, names, sizeof names);
+    if (bytes < 0) return err(errno);
+    for (const char* key = names; key < names + bytes; key += strlen(key) + 1)
+      if (!strcmp(key, kFlagsAttr)) return EACCES_;
+    return 0;
+  }
   if (n < 0) return errno == ENODATA ? 0 : err(errno);
   if (n == sizeof(uint32_t)) {
     *flags = record.before.flags;
