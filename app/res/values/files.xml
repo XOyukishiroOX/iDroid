@@ -12,10 +12,10 @@
     <string name="mac_dmg_none">Save a .dmg file in Downloads on the Mac, or copy one to Mac Downloads in Android Files.</string>
     <string name="mac_dmg_busy">Another disk image is being extracted.</string>
     <string name="mac_dmg_working">Extracting apps from %1$s…</string>
-    <string name="mac_dmg_done">Open Downloads › %1$s in Finder. You can drag the apps to Applications.</string>
+    <string name="mac_dmg_done">Open Downloads › %1$s in Finder and double-click an app to open it.</string>
     <string name="mac_dmg_exists">Downloads already contains “%1$s”. Rename the disk image or move the existing item and try again.</string>
     <string name="mac_dmg_no_apps">No .app folders at the top level of this disk image. Package installers are not supported.</string>
-    <string name="mac_dmg_unsupported">This image or one of its files is unsupported. Choose an unencrypted HFS+ or APFS disk image with apps you can drag to Applications.</string>
+    <string name="mac_dmg_unsupported">This image or one of its files is unsupported. Choose an unencrypted HFS+ or APFS disk image with app bundles at the top level.</string>
     <string name="mac_dmg_space">Not enough storage to extract the apps. Free some space on Android and try again.</string>
     <string name="mac_dmg_failed">Could not extract the apps. Check that the download finished and the disk image is intact.</string>
     <string name="files_root_files_summary">iOS Files app storage</string>

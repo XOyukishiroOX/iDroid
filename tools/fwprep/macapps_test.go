@@ -163,6 +163,49 @@ func TestMacApps(t *testing.T) {
 	}
 }
 
+func TestMacAppsRecoverInterruptedExtraction(t *testing.T) {
+	home, dir := appDownloads(t)
+	stage := filepath.Join(home, "mac-apps.new")
+	if err := os.MkdirAll(stage+"/Partial.app", 0700); err != nil {
+		t.Fatal(err)
+	}
+	image := appFixture(t, "Sample.app", "MacOS/Test", nil)
+	if err := os.WriteFile(dir+"/Test.dmg", image, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dir, stage+"/Partial.app/link"); err != nil {
+		t.Fatal(err)
+	}
+	active, err := os.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer active.Close()
+	if err := unix.Flock(int(active.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	if err := unpackMacApps(home, "Test.dmg"); !errors.Is(err, unix.EWOULDBLOCK) {
+		t.Fatal("another extractor entered the staging area", err)
+	}
+	if _, err := os.Lstat(stage + "/Partial.app/link"); err != nil {
+		t.Fatal("removed active extraction", err)
+	}
+	if err := active.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := unpackMacApps(home, "Test.dmg"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{stage, dir + "/Test/Partial.app"} {
+		if _, err := os.Lstat(name); !os.IsNotExist(err) {
+			t.Fatalf("left interrupted extraction at %s: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(dir + "/Test/Sample.app/Contents/MacOS/Test"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMacAppsRejectsPartialCopies(t *testing.T) {
 	be := binary.BigEndian
 	for _, tc := range []struct {

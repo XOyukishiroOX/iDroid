@@ -131,8 +131,10 @@ build/host/fwprep mac-apps MAC_HOME Example.dmg
 ```
 
 This creates `Downloads/Example/` containing the top-level application bundles.
-Open that folder in Finder to move the apps to Applications. The image is left
-in place. An existing destination is never replaced. No app is launched.
+Open that folder in Finder and double-click the app. The image is left in
+place. An existing destination is never replaced. No app is launched by
+extraction. The Mac instance reserves `mac-apps.new` for incomplete output.
+The next extraction or deleting the Mac removes an interrupted copy.
 
 The reader accepts unencrypted, single-file UDIF images with XML block tables,
 HFS+/HFSX or one supported APFS volume. The input and extracted files are each

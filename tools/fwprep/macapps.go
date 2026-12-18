@@ -72,7 +72,18 @@ func unpackMacApps(home, name string) error {
 	if err != nil {
 		return err
 	}
-	for _, part := range []string{"root", "Users", "darwin", "Downloads"} {
+	// One private staging location per Mac. A killed extractor releases
+	// the lock even if its deferred cleanup never runs. Lock the parent
+	// since publishing the staged directory moves it out of the way.
+	defer unix.Close(dir)
+	if err := unix.Flock(dir, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return err
+	}
+	dir, err = unix.Openat(dir, "root", dirFlags, 0)
+	if err != nil {
+		return err
+	}
+	for _, part := range []string{"Users", "darwin", "Downloads"} {
 		next, err := unix.Openat(dir, part, dirFlags, 0)
 		unix.Close(dir)
 		if err != nil {
@@ -81,6 +92,12 @@ func unpackMacApps(home, name string) error {
 		dir = next
 	}
 	defer unix.Close(dir)
+	// Reserved alongside root.new, outside the guest. RemoveAll unlinks
+	// symlinks inside interrupted bundles without following their targets.
+	stage := filepath.Join(home, "mac-apps.new")
+	if err := os.RemoveAll(stage); err != nil {
+		return err
+	}
 	var st unix.Stat_t
 	if err := unix.Fstatat(dir, out, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
 		return os.ErrExist
@@ -115,8 +132,7 @@ func unpackMacApps(home, name string) error {
 	if err != nil {
 		return err
 	}
-	stage, err := os.MkdirTemp(home, ".mac-apps-")
-	if err != nil {
+	if err := os.Mkdir(stage, 0700); err != nil {
 		return err
 	}
 	defer os.RemoveAll(stage)

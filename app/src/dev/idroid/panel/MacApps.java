@@ -92,7 +92,11 @@ final class MacApps {
         new Thread(() -> {
             int result;
             try {
-                result = unpack(tool, home, name);
+                // The same worker serializes system deletion with extraction.
+                result = Installer.between(() -> unpack(tool, home, name));
+            } catch (Exception e) {
+                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+                result = R.string.mac_dmg_failed;
             } finally {
                 busy.set(false);
             }
