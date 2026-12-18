@@ -201,30 +201,68 @@ static int new_document_id(uint32_t* document) {
   return e;
 }
 
-int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow, uint32_t document) {
+// A four-byte value is the original flags format. Keep a tracked ID in
+// the same xattr as its flag so a failed write cannot publish half a pair.
+struct FileFlags {
+  uint32_t flags, id;
+};
+
+// During replacement either process can die at any instruction, including
+// after renameat2 returned but before the first cleanup write. The host
+// rename is the commit point. Only singly linked files are staged.
+struct SaveFlags {
+  FileFlags before, after;
+  uint64_t dev, parent;
+  char name[256];
+};
+
+static int save_name(const char* proc, SaveFlags& record) {
+  char file[4096];
+  ssize_t n = readlink(proc, file, sizeof file);
+  if (n < 0) return err(errno);
+  if (n == sizeof file) return ENAMETOOLONG_;
+  file[n] = 0;
+  char* slash = strrchr(file, '/');
+  if (!slash || strlen(slash + 1) >= sizeof record.name) return EIO_;
+  strcpy(record.name, slash + 1);
+  slash[1] = 0;
+  struct ::stat parent;
+  if (stat(file, &parent)) return err(errno);
+  record.dev = parent.st_dev;
+  record.parent = parent.st_ino;
+  return 0;
+}
+
+int stage_guest_flags(const char* proc, uint32_t flags, uint32_t id, uint32_t next) {
+  SaveFlags record{};
+  record.before = {flags, id};
+  record.after = {next ? flags | UF_TRACKED_ : flags & ~UF_TRACKED_, next};
+  if (int e = save_name(proc, record)) return e;
+  return setxattr(proc, kFlagsAttr, &record, sizeof record, 0) ? err(errno) : 0;
+}
+
+static int write_flags(const char* host_path, int fd, bool follow, FileFlags value) {
+  size_t size = value.id ? sizeof value : sizeof value.flags;
+  int r = fd >= 0 ? fsetxattr(fd, kFlagsAttr, &value, size, 0)
+                  : follow ? setxattr(host_path, kFlagsAttr, &value, size, 0)
+                           : lsetxattr(host_path, kFlagsAttr, &value, size, 0);
+  if (r != 0 && (g_macos_ssv || (errno != ENOTSUP && errno != EOPNOTSUPP))) return err(errno);
+  return 0;
+}
+
+int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) {
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
-  // Linux forbids user.* xattrs (EPERM) on anything other than regular files and directories
-  // (sockets, FIFOs, symlinks, device nodes).
   if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
+  uint32_t document = 0;
   if (g_macos_ssv && (flags & UF_TRACKED_)) {
-    uint32_t old = 0;
-    uint32_t before = get_guest_flags(host_path, fd, follow, &old);
-    if (!document) document = old;
+    uint32_t before;
+    if (int e = read_guest_flags(host_path, fd, follow, &before, &document)) return e;
     if (!document) {
       if (int e = new_document_id(&document)) return e;
-    }
-    if (old != document) {
-      r = fd >= 0 ? fsetxattr(fd, kDocumentAttr, &document, sizeof document, 0)
-                  : follow ? setxattr(host_path, kDocumentAttr, &document, sizeof document, 0)
-                           : lsetxattr(host_path, kDocumentAttr, &document, sizeof document, 0);
-      if (r) return err(errno);
-    }
-    // Changing just the ID must have a single commit point. A second
-    // (redundant) write could fail after the ID had already changed.
-    if (before == flags) return 0;
+    } else if (flags == before) return 0;
   }
   if (flags == 0 && !g_macos_ssv) {
     if (fd >= 0) fremovexattr(fd, kFlagsAttr);
@@ -232,11 +270,7 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow, 
     else lremovexattr(host_path, kFlagsAttr);
     return 0;
   }
-  r = fd >= 0 ? fsetxattr(fd, kFlagsAttr, &flags, 4, 0)
-              : (follow ? setxattr(host_path, kFlagsAttr, &flags, 4, 0)
-                        : lsetxattr(host_path, kFlagsAttr, &flags, 4, 0));
-  if (r != 0 && (g_macos_ssv || (errno != ENOTSUP && errno != EOPNOTSUPP))) return err(errno);
-  return 0;
+  return write_flags(host_path, fd, follow, {flags, document});
 }
 
 namespace {
@@ -358,42 +392,86 @@ bool is_macos_sealed_fd(int fd) {
   return is_macos_sealed_host_path(buf);
 }
 
-uint32_t get_guest_flags(const char* host_path, int fd, bool follow, uint32_t* document) {
+int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
+                     uint32_t* document, bool finish) {
+  *flags = 0;
   if (document) *document = 0;
-  char fd_buf[4096];
+  char fd_buf[4096], proc[32];
   const char* p = host_path;
-  if (!p && fd >= 0) {
-    char proc[32];
+  if (fd >= 0) {
     path::format_proc_self_fd(proc, sizeof proc, fd);
-    ssize_t n = readlink(proc, fd_buf, sizeof fd_buf - 1);
-    if (n > 0) {
-      fd_buf[n] = 0;
-      p = fd_buf;
-    }
-  }
-  if (p && is_macos_sealed_host_path(p)) return 0x00080000u;  // SF_RESTRICTED
-  if (p && is_immutable_system_path(p)) return 0;
-  auto read_word = [&](const char* key) -> uint32_t {
-    uint32_t word;
-    ssize_t n = fd >= 0 ? fgetxattr(fd, key, &word, sizeof word)
-                        : follow ? getxattr(host_path, key, &word, sizeof word)
-                                 : lgetxattr(host_path, key, &word, sizeof word);
-    // O_PATH pins the inode but cannot read xattrs directly. As for
-    // creation times, never follow a descriptor of a symlink.
-    if (fd >= 0 && n < 0 && errno == EBADF) {
-      struct ::stat st;
-      if (fstat(fd, &st) == 0 && !S_ISLNK(st.st_mode)) {
-        char proc[32];
-        path::format_proc_self_fd(proc, sizeof proc, fd);
-        n = getxattr(proc, key, &word, sizeof word);
+    if (!p) {
+      ssize_t n = readlink(proc, fd_buf, sizeof fd_buf - 1);
+      if (n > 0) {
+        fd_buf[n] = 0;
+        p = fd_buf;
       }
     }
-    return n == sizeof word ? word : 0;
+  }
+  if (p && is_macos_sealed_host_path(p)) {
+    *flags = 0x00080000u;  // SF_RESTRICTED
+    return 0;
+  }
+  if (p && is_immutable_system_path(p)) return 0;
+  auto read = [&](const char* key, void* data, size_t size) -> ssize_t {
+    if (fd < 0) return follow ? getxattr(host_path, key, data, size) : lgetxattr(host_path, key, data, size);
+    ssize_t n = fgetxattr(fd, key, data, size);
+    if (n >= 0 || errno != EBADF) return n;
+    // O_PATH pins the inode but cannot read xattrs directly.
+    struct ::stat st;
+    if (fstat(fd, &st)) return -1;
+    if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) return getxattr(proc, key, data, size);
+    errno = ENODATA;
+    return -1;
   };
-  uint32_t flags = read_word(kFlagsAttr);
-  // An untracked file has no ID, even if it used to have one. Re-enabling
-  // tracking allocates a fresh ID before making the flag visible.
-  if (document && g_macos_ssv && (flags & UF_TRACKED_)) *document = read_word(kDocumentAttr);
+  SaveFlags record;
+  ssize_t n = read(kFlagsAttr, &record, sizeof record);
+  if (n < 0) return errno == ENODATA ? 0 : err(errno);
+  if (n == sizeof(uint32_t)) {
+    *flags = record.before.flags;
+    // Legacy Data trees can have a separate ID, or only UF_TRACKED.
+    if (!document || !g_macos_ssv || !(*flags & UF_TRACKED_)) return 0;
+    uint32_t old;
+    n = read(kDocumentAttr, &old, sizeof old);
+    if (n < 0) return errno == ENODATA ? 0 : err(errno);
+    if (n != sizeof old || !old) return EIO_;
+    *document = old;
+    return 0;
+  }
+  bool staged = n == sizeof record;
+  if (!staged && n != sizeof(FileFlags)) return EIO_;
+  FileFlags value = record.before;
+  if (staged) {
+    // Resolve by the actual pinned name, even for an already open file.
+    if (fd < 0) {
+      int pin = open(host_path, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW));
+      if (pin < 0) return err(errno);
+      int e = read_guest_flags(nullptr, pin, true, flags, document, finish);
+      close(pin);
+      return e;
+    }
+    struct ::stat st;
+    if (fstat(fd, &st)) return err(errno);
+    SaveFlags now{};
+    if (st.st_nlink) {
+      if (int e = save_name(proc, now)) return e;
+    }
+    if (!st.st_nlink || now.dev != record.dev || now.parent != record.parent ||
+        strncmp(now.name, record.name, sizeof now.name)) value = record.after;
+  }
+  if (!!(value.flags & UF_TRACKED_) != !!value.id) return EIO_;
+  // A later move must not change the interpretation of an interrupted save.
+  if (staged && finish) {
+    if (int e = write_flags(proc, -1, true, value)) return e;
+  }
+  *flags = value.flags;
+  if (document) *document = value.id;
+  return 0;
+}
+
+uint32_t get_guest_flags(const char* host_path, int fd, bool follow, uint32_t* document) {
+  uint32_t flags;
+  read_guest_flags(host_path, fd, follow, &flags, document);
   return flags;
 }
 

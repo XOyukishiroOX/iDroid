@@ -74,13 +74,13 @@ static void mac_safe_save(void) {
   CHECK(!unlinkat(g_dir, "moved", 0));
 }
 
-// Hard links keep each identity attached to its inode while the names
-// change. A path query must never mix the two generations of "first".
+// A safe save swaps two single-link files. The saved name must keep its
+// ID throughout, with the owner and mode of the inode at that name.
 static void mac_lookup_race(const char* dir) {
   int a = openat(g_dir, "first", O_CREAT | O_EXCL | O_RDWR, 0600);
   int b = openat(g_dir, "second", O_CREAT | O_EXCL | O_RDWR, 0600);
   CHECK(a >= 0 && b >= 0 && !fchflags(a, UF_TRACKED));
-  CHECK(!linkat(g_dir, "first", g_dir, "alias", 0));
+  CHECK(!fchmod(a, 0400) && !fchown(a, 501, 20));
   struct stat sa, sb;
   CHECK(!fstat(a, &sa) && !fstat(b, &sb));
   uint32_t id = document_id(a);
@@ -88,7 +88,8 @@ static void mac_lookup_race(const char* dir) {
   char path[1024];
   snprintf(path, sizeof path, "%s/first", dir);
   struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT,
-                        .commonattr = ATTR_CMN_FILEID | ATTR_CMN_DOCUMENT_ID};
+                        .commonattr = ATTR_CMN_OWNERID | ATTR_CMN_GRPID | ATTR_CMN_ACCESSMASK |
+                                      ATTR_CMN_FILEID | ATTR_CMN_DOCUMENT_ID};
   pid_t pid = fork();
   CHECK(pid >= 0);
   if (!pid) {
@@ -97,15 +98,17 @@ static void mac_lookup_race(const char* dir) {
     _exit(0);
   }
   for (int i = 0; i < 512; ++i) {
-    struct { uint32_t len, doc; uint64_t ino; } info;
+    struct __attribute__((packed)) { uint32_t len, uid, gid, mode, doc; uint64_t ino; } info;
     CHECK(!getattrlist(path, &al, &info, sizeof info, FSOPT_ATTR_CMN_EXTENDED | FSOPT_NOFOLLOW));
-    CHECK((info.ino == sa.st_ino && info.doc == id) || (info.ino == sb.st_ino && !info.doc));
+    const struct stat* expected = info.ino == sa.st_ino ? &sa : &sb;
+    CHECK(info.doc == id && info.ino == expected->st_ino && info.uid == expected->st_uid &&
+          info.gid == expected->st_gid && info.mode == expected->st_mode);
   }
   int status;
   CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
   close(a);
   close(b);
-  CHECK(!unlinkat(g_dir, "first", 0) && !unlinkat(g_dir, "second", 0) && !unlinkat(g_dir, "alias", 0));
+  CHECK(!unlinkat(g_dir, "first", 0) && !unlinkat(g_dir, "second", 0));
 }
 
 // What a user who owns nothing here is refused, and the one thing it is not.

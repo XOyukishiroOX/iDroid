@@ -103,7 +103,10 @@ int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, ui
 // On macOS, tracking a document assigns it an ID unless a safe save supplies
 // the existing one. UF_TRACKED and ATTR_CMN_DOCUMENT_ID: Darwin sys/stat.h, sys/attr.h.
 inline constexpr uint32_t UF_TRACKED_ = 0x40;
-int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow = true, uint32_t document = 0);
+int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow = true);
+int stage_guest_flags(const char* proc, uint32_t flags, uint32_t id, uint32_t next);
+int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
+                     uint32_t* document, bool finish = false);
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true, uint32_t* document = nullptr);
 // The creation time (setattrlist ATTR_CMN_CRTIME), persisted in user.idroid.crtime: Linux
 // keeps no settable birth time. Safari's SandboxBroker stamps a download bundle's creation

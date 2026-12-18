@@ -1488,7 +1488,9 @@ Sys do_getdirentries64(const uint64_t* a) {
         if (base_len + e.namlen < sizeof g) {
           memcpy(g + base_len, e.name, e.namlen);
           g[base_len + e.namlen] = '\0';
-          if (volume_root(g)) memcpy(block + record, &root_id, sizeof root_id);
+          struct stat entry;
+          if (volume_root(g) && !fstatat(static_cast<int>(a[0]), e.name, &entry, AT_SYMLINK_NOFOLLOW) &&
+              S_ISDIR(entry.st_mode)) memcpy(block + record, &root_id, sizeof root_id);
           else note_inode_path(fsid, e.ino, g);
         }
       }

@@ -18,13 +18,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static int listed_root(const char* path, const char* name) {
+static int listed_id(const char* path, const char* name, uint64_t expected) {
   DIR* dir = opendir(path);
   if (!dir) return 0;
   int ok = 0;
   struct dirent* e;
   while ((e = readdir(dir))) {
-    if (!strcmp(e->d_name, name)) { ok = e->d_ino == 2; break; }
+    if (!strcmp(e->d_name, name)) { ok = e->d_ino == expected; break; }
   }
   closedir(dir);
   return ok;
@@ -122,7 +122,10 @@ static int renamed_hint(const char* dir) {
 }
 
 int main(void) {
-  int root = volume_root() && listed_root("/", ".") && listed_root("/", "..") && listed_root("/usr", "..");
+  int root = volume_root() && listed_id("/", ".", 2) && listed_id("/", "..", 2) && listed_id("/usr", "..", 2);
+  struct stat cryptex;
+  if (!lstat("/System/Cryptexes/OS", &cryptex) && S_ISLNK(cryptex.st_mode))
+    root &= listed_id("/System/Cryptexes", "OS", cryptex.st_ino);
   printf("open volume root by id: %s\n", root ? "found" : "lost");
   const char* dir = "/tmp/bigdir";
   enum { kFiles = 700 };

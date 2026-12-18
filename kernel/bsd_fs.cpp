@@ -430,7 +430,7 @@ class AttrHold {
     auto stripe = [](const char* name) {
       return kAttrStripes + std::hash<std::string_view>{}(name) % kNameStripes;
     };
-    lock(stripe(from), stripe(to));
+    if (from) lock(stripe(from), stripe(to));
   }
   ~AttrHold() {
     if (second_) second_->unlock();
@@ -477,13 +477,13 @@ constexpr uint32_t kCmnExtRelPath = 0x4, kCmnExtNoFirmlinkPath = 0x20,
 
 // The caller holds the inode stripe. Older Data trees may already have
 // UF_TRACKED set without an ID. Allocate once, even on the first lookup.
-int document_flags(int fd, uint32_t* flags, uint32_t* id) {
-  *flags = d::get_guest_flags(nullptr, fd, true, id);
+int document_flags(int fd, uint32_t* flags, uint32_t* id, bool finish = false) {
+  if (int e = d::read_guest_flags(nullptr, fd, true, flags, id, finish)) return e;
   if (!(*flags & d::UF_TRACKED_) || *id) return 0;
   char file[32];
   path::format_proc_self_fd(file, sizeof file, fd);
   if (int e = d::set_guest_flags(file, -1, *flags)) return e;
-  *flags = d::get_guest_flags(nullptr, fd, true, id);
+  if (int e = d::read_guest_flags(nullptr, fd, true, flags, id)) return e;
   return *id ? 0 : d::EIO_;
 }
 
@@ -503,7 +503,9 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     int fd = -1;
     ~Pin() { if (fd >= 0) close(fd); }
   } pin;
-  if (fd < 0 && d::g_macos_ssv && (common & 0x100000)) {
+  const char* locked_path = fd < 0 && d::g_macos_ssv && (common & 0x100000) ? host_path : nullptr;
+  AttrHold order(locked_path, locked_path);
+  if (locked_path) {
     pin.fd = open(host_path, O_PATH | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0));
     if (pin.fd < 0) return Sys::fail(d::err(errno));
     fd = pin.fd;
@@ -514,7 +516,14 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   if (dir_only && !S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
   bool need_owner = (common & (0x8000u | 0x10000u)) != 0;
   bool need_mode = (common & 0x20000u) != 0;
-  d::apply_guest_mode(st, host_path, fd, !nofollow, need_owner, need_mode);
+  if (pin.fd >= 0 && !S_ISLNK(st.st_mode) && (need_owner || need_mode)) {
+    // O_PATH cannot use fgetxattr. Keep owner and mode on this same inode.
+    char proc[32];
+    path::format_proc_self_fd(proc, sizeof proc, fd);
+    d::apply_guest_mode(st, proc, -1, true, need_owner, need_mode);
+  } else {
+    d::apply_guest_mode(st, host_path, fd, !nofollow, need_owner, need_mode);
+  }
   bool returned = common & 0x80000000u;
   const uint32_t kCmnKnown = 0x7FFFFFFFu, kDirKnown = 0x3F, kFileKnown = 0x37FF & ~0x800u;
   uint32_t vol_known = 0x80000000u | 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 |
@@ -849,7 +858,11 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
   {
     AttrHold hold(st);
     if (cas) {
-      flags.actual = d::get_guest_flags(file, -1);
+      if (d::g_macos_ssv) {
+        if (int e = d::read_guest_flags(file, -1, true, &flags.actual, nullptr)) return Sys::fail(e);
+      } else {
+        flags.actual = d::get_guest_flags(file, -1);
+      }
       const auto uid = proc::cred().euid;
       if (uid && (uid != st.st_uid || ((flags.desired ^ flags.actual) & 0xffff0000u)))
         return Sys::fail(d::EPERM_);
@@ -878,18 +891,6 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
   // A second save to the same name must pin the new target, not the
   // previous one. The inode locks alone cannot serialize that lookup.
   AttrHold order(from, to);
-  // Most moves have no replacement at all. Let the host check that and
-  // rename in one operation, without looking up an xattr on a missing file.
-  if (!flags) {
-    if (!syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, 1u /*RENAME_NOREPLACE*/)) return Sys::ok();
-    if (errno != EEXIST && errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP)
-      return Sys::fail(d::err(errno));
-  }
-  if ((flags & 1u /*RENAME_NOREPLACE*/) ||
-      (!(d::get_guest_flags(to, -1, false) & d::UF_TRACKED_) &&
-       !(swap && (d::get_guest_flags(from, -1, false) & d::UF_TRACKED_))))
-    return perform();
-
   // Pin both objects: a second rename must not transfer a document ID to
   // an unrelated replacement. O_PATH also leaves guest record locks alone.
   struct File {
@@ -901,41 +902,44 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
       if (fd >= 0) path::format_proc_self_fd(proc, sizeof proc, fd);
     }
     ~File() { if (fd >= 0) close(fd); }
-    bool regular() {
-      return fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1;
-    }
+    bool regular() const { return fd >= 0 && S_ISREG(st.st_mode) && st.st_nlink == 1; }
     bool at(const char* path) const {
       struct stat now;
       return !lstat(path, &now) && now.st_ino == st.st_ino && now.st_dev == st.st_dev;
     }
-    int read() { return document_flags(fd, &flags, &id); }
-    int set_id(uint32_t next) const {
-      uint32_t updated = next ? flags | d::UF_TRACKED_ : flags & ~d::UF_TRACKED_;
-      return d::set_guest_flags(proc, -1, updated, true, next);
+    int read() { return document_flags(fd, &flags, &id, true); }
+    int stage(uint32_t next) const { return d::stage_guest_flags(proc, flags, id, next); }
+    void finish() {
+      // Compaction is optional once the syscall decided which pair is
+      // visible. A failed cleanup is retried before the next move.
+      d::read_guest_flags(nullptr, fd, true, &flags, &id, true);
     }
   };
   File src(from);
   if (src.fd < 0) return Sys::fail(d::err(errno));
   File dst(to);
-  if (dst.fd < 0) return Sys::fail(d::err(errno));
-  if (!src.regular() || !dst.regular() || src.st.st_ino == dst.st.st_ino || volume_dev(from) != volume_dev(to))
-    return perform();
-  AttrHold hold(src.st, &dst.st);
-  if (int e = src.read()) return Sys::fail(e);
-  if (int e = dst.read()) return Sys::fail(e);
-  if ((!dst.id && !swap) || src.id == dst.id) return perform();
+  if (dst.fd < 0 && errno != ENOENT) return Sys::fail(d::err(errno));
+  if (fstat(src.fd, &src.st) || (dst.fd >= 0 && fstat(dst.fd, &dst.st))) return Sys::fail(d::err(errno));
+  const bool source = src.regular(), target = dst.regular();
+  if (!source && !(target && swap)) return perform();
+  AttrHold hold(source ? src.st : dst.st, source && target ? &dst.st : nullptr);
+  // Reconcile any earlier interrupted save before changing a name, even
+  // when the new name does not exist or is on another guest volume.
+  if (source) {
+    if (int e = src.read()) return Sys::fail(e);
+  }
+  if (target && (source || swap)) {
+    if (int e = dst.read()) return Sys::fail(e);
+  }
+  if (!source || !target || (flags & 1u) || src.st.st_ino == dst.st.st_ino ||
+      volume_dev(from) != volume_dev(to) || (!dst.id && !swap) || src.id == dst.id) return perform();
   if (!src.at(from) || !dst.at(to)) return Sys::fail(d::EAGAIN_);
 
-  // Stage both IDs before moving either name. On an error, restore the
-  // pinned originals while readers are still excluded by the inode locks.
-  if (int e = src.set_id(dst.id)) return Sys::fail(e);
-  const int e = dst.set_id(swap ? src.id : 0);
+  if (int e = src.stage(dst.id)) return Sys::fail(e);
+  int e = dst.stage(swap ? src.id : 0);
   Sys result = e ? Sys::fail(e) : perform();
-  if (result.err) {
-    int undo_dst = e ? 0 : dst.set_id(dst.id);
-    int undo_src = src.set_id(src.id);
-    if (undo_dst || undo_src) return Sys::fail(d::EIO_);
-  }
+  src.finish();
+  if (!e) dst.finish();
   return result;
 }
 

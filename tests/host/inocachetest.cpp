@@ -6,6 +6,7 @@
 //   scripts/test-host.sh
 #include <dirent.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -87,13 +88,22 @@ static void rm_rf(const std::string& p) {
 
 // Fail exactly one of the descriptor-pinned metadata writes. Stick to
 // the real filesystem for all other writes, including rollback.
-static int fail_write;
+static int fail_write, fail_read, kill_write;
+extern "C" ssize_t __wrap_getxattr(const char* path, const char* key, void* data, size_t size) {
+  if (fail_read && !strncmp(path, "/proc/self/fd/", 14) && !--fail_read) {
+    errno = EIO;
+    return -1;
+  }
+  return syscall(SYS_getxattr, path, key, data, size);
+}
 extern "C" int __wrap_setxattr(const char* path, const char* key, const void* data, size_t size, int flags) {
   if (fail_write && !strncmp(path, "/proc/self/fd/", 14) && !--fail_write) {
     errno = ENOSPC;
     return -1;
   }
-  return syscall(SYS_setxattr, path, key, data, size, flags);
+  int r = syscall(SYS_setxattr, path, key, data, size, flags);
+  if (!r && kill_write && !strncmp(path, "/proc/self/fd/", 14) && !--kill_write) kill(getpid(), SIGKILL);
+  return r;
 }
 
 static void save_checks(const std::string& dir) {
@@ -112,15 +122,42 @@ static void save_checks(const std::string& dir) {
   check(src >= 0 && dst >= 0 && !darwin::set_guest_flags(nullptr, dst, darwin::UF_TRACKED_),
         "prepare a tracked destination and untracked replacement");
   uint32_t original = id(dst);
-  for (int write : {1, 2, 3}) {
+  for (int read : {1, 2}) {
+    fail_read = read;
+    auto result = trap::rename_files(a.c_str(), b.c_str(), 0);
+    fail_read = 0;
+    check(result.err == darwin::EIO_ && at(src, a) && at(dst, b) && !id(src) && id(dst) == original,
+          "failed pinned metadata read cannot silently untrack a document");
+  }
+  for (int write : {1, 2}) {
     fail_write = write;
     auto result = trap::rename_files(a.c_str(), b.c_str(), 0);
     fail_write = 0;
     check(result.err == darwin::ENOSPC_ && at(src, a) && at(dst, b) && !id(src) && id(dst) == original,
           "a failed metadata write leaves both names and revision IDs intact");
   }
+  auto interrupt = [&](int flags, int write) {
+    pid_t pid = fork();
+    if (!pid) {
+      kill_write = write;
+      trap::rename_files(a.c_str(), b.c_str(), flags);
+      _exit(1);
+    }
+    int status;
+    return pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+  };
+  check(interrupt(0, 2) && at(src, a) && at(dst, b) && !id(src) && id(dst) == original,
+        "death before replacement preserves both original IDs");
+  auto moved = dir + "/moved";
+  check(!trap::rename_files(a.c_str(), moved.c_str(), 0).err && !id(src) &&
+            !trap::rename_files(moved.c_str(), a.c_str(), 0).err && !id(src),
+        "a later move cannot commit an aborted replacement");
   check(!darwin::set_guest_flags(nullptr, src, darwin::UF_TRACKED_), "track both sides of exchange");
   uint32_t other = id(src);
+  // Clear the outstanding destination record left by the interrupted save.
+  uint32_t old_flags, old_id;
+  check(!darwin::read_guest_flags(nullptr, dst, true, &old_flags, &old_id, true) && old_id == original,
+        "compact an interrupted destination");
   fail_write = 2;
   auto result = trap::rename_files(a.c_str(), b.c_str(), 2);
   fail_write = 0;
@@ -128,12 +165,25 @@ static void save_checks(const std::string& dir) {
             at(src, a) && at(dst, b), "second exchange write failure rolls back the first");
   check(trap::rename_files(a.c_str(), b.c_str(), 2 | 4).err && at(src, a) && at(dst, b) &&
             id(src) == other && id(dst) == original, "host rename failure rolls back both IDs");
-  check(!trap::rename_files(a.c_str(), b.c_str(), 2).err && at(src, b) && at(dst, a) &&
-            id(src) == original && id(dst) == other, "exchange commits both IDs at the original names");
+  check(interrupt(2, 2) && at(src, a) && at(dst, b) && id(src) == other && id(dst) == original,
+        "death before exchange preserves both original IDs");
+  check(!darwin::read_guest_flags(nullptr, src, true, &old_flags, &old_id, true) &&
+            !darwin::read_guest_flags(nullptr, dst, true, &old_flags, &old_id, true),
+        "recover both exchange participants");
+  check(interrupt(2, 3) && at(src, b) && at(dst, a) && id(src) == original && id(dst) == other,
+        "death during cleanup commits both exchanged IDs at the original names");
   const uint32_t tracked = darwin::UF_TRACKED_;
-  check(!darwin::set_guest_flags(nullptr, dst, 0) &&
-            !syscall(SYS_fremovexattr, dst, "user.idroid.docid") &&
-            !syscall(SYS_fsetxattr, dst, "user.idroid.flags", &tracked, sizeof tracked, 0) && !id(dst) &&
+  check(!syscall(SYS_fsetxattr, dst, "user.idroid.flags", &tracked, sizeof tracked, 0) &&
+            !syscall(SYS_fsetxattr, dst, "user.idroid.docid", &other, sizeof other, 0), "prepare legacy ID");
+  fail_read = 3;
+  result = trap::rename_files(b.c_str(), a.c_str(), 0);
+  fail_read = 0;
+  check(result.err == darwin::EIO_ && at(src, b) && at(dst, a) && id(dst) == other,
+        "failed legacy ID read must not allocate a new ID");
+  check(!syscall(SYS_fsetxattr, dst, "user.idroid.docid", &other, 1, 0) &&
+            trap::rename_files(b.c_str(), a.c_str(), 0).err == darwin::EIO_ && at(dst, a),
+        "reject a short document ID instead of repairing it");
+  check(!syscall(SYS_fremovexattr, dst, "user.idroid.docid") && !id(dst) &&
             !trap::rename_files(b.c_str(), a.c_str(), 0).err && id(src) && id(src) != original && !id(dst),
         "replacement repairs a legacy tracked file with no ID");
   close(src);
