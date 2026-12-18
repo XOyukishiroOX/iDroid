@@ -4,10 +4,33 @@
 // xcrun clang -fobjc-arc -framework Foundation -framework CoreServices mac-quarantine-probe.m -o mac-quarantine-probe
 #import <CoreServices/CoreServices.h>
 #import <Foundation/Foundation.h>
+#include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+
+// macOS 26B131 Quarantine path calls, as used by libquarantine.
+extern int __mac_syscall(const char*, int, void*);
+static BOOL boundaries(NSString *path) {
+  const char* file = path.fileSystemRepresentation;
+  NSString* withSlash = [path stringByAppendingString:@"/"];
+  const char* slash = withSlash.fileSystemRepresentation;
+  char buf[384] = "q/0081;00000000;;";
+  size_t size = sizeof buf;
+  uintptr_t args[] = {(uintptr_t)slash, (uintptr_t)&size, (uintptr_t)buf};
+  if (__mac_syscall("Quarantine", 80, args) != -1 || errno != ENOTDIR) return NO;
+  args[1] = sizeof "q/0081;00000000;;";
+  if (__mac_syscall("Quarantine", 81, args) != -1 || errno != ENOTDIR) return NO;
+  args[0] = (uintptr_t)file;
+  args[1] = (uintptr_t)&size;
+  for (size_t n = 0; n <= 3; n += 3) {
+    if (setxattr(file, "com.apple.quarantine", "a\0b", n, 0, 0)) return NO;
+    if (__mac_syscall("Quarantine", 80, args) != -1 || errno != EINVAL) return NO;
+  }
+  return YES;
+}
 
 static BOOL check(NSString *path) {
   // A new URL each time to avoid reading a value cached by the setter.
@@ -39,7 +62,7 @@ int main(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     BOOL ok = [fm createFileAtPath:source contents:nil attributes:nil] &&
               [[NSURL fileURLWithPath:source] setResourceValue:properties forKey:NSURLQuarantinePropertiesKey error:&error] &&
-              check(source) && [fm copyItemAtPath:source toPath:copy error:&error] && check(copy);
+              check(source) && [fm copyItemAtPath:source toPath:copy error:&error] && check(copy) && boundaries(copy);
     if (error) fprintf(stderr, "%s\n", error.description.UTF8String);
     unlink(copy.fileSystemRepresentation);
     unlink(source.fileSystemRepresentation);

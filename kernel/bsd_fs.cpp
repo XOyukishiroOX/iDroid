@@ -965,6 +965,8 @@ Sys quarantine_attr(int held, bool write, const QuarantineFileArgs& a) {
   ssize_t n = getxattr(file, name, buf + 2, sizeof buf - 3);
   if (n < 0 && (errno == ENODATA || errno == ENOTSUP)) return Sys::fail(d::ENOATTR_);
   if (n < 0) return Sys::fail(d::err(errno));
+  // Raw setxattr callers can write data that has no wire representation.
+  if (n == 0 || memchr(buf + 2, 0, n)) return Sys::fail(d::EINVAL_);
   uint64_t used = n + 3;
   if (cap < used) return Sys::fail(d::ERANGE_);
   if (!copy_out(a.data, buf, used) || !copy_out(a.size, &used, sizeof used)) return Sys::fail(d::EFAULT_);
@@ -984,8 +986,10 @@ Sys quarantine_file(uint32_t call, uint64_t arg) {
   } else {
     char gpath[kDarwinPathMax], hp[path::kMax];
     if (int e = copy_in_path(args.file, gpath)) return Sys::fail(e);
+    const size_t len = strlen(gpath);
+    const bool dir_only = len && gpath[len - 1] == '/';
     if (int e = path::resolve(gpath, true, hp)) return Sys::fail(e);
-    held = open(hp, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    held = open(hp, O_PATH | O_NOFOLLOW | O_CLOEXEC | (dir_only ? O_DIRECTORY : 0));
     if (held < 0) return Sys::fail(d::err(errno));
   }
   Sys r = quarantine_attr(held, call & 1, args);
