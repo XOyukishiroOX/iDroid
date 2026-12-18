@@ -1301,6 +1301,7 @@ Sys quarantine_attr(int held, bool write, const QuarantineFileArgs& a) {
 Sys quarantine_file(uint32_t call, uint64_t arg) {
   QuarantineFileArgs args;
   if (!copy_in(&args, arg, sizeof args)) return Sys::fail(d::EFAULT_);
+  const bool write = (call & 1) != 0;
   int held;
   if (call >= 82) {
     if (args.file > INT32_MAX) return Sys::fail(d::EBADF_);
@@ -1312,10 +1313,11 @@ Sys quarantine_file(uint32_t call, uint64_t arg) {
     const size_t len = strlen(gpath);
     const bool dir_only = len && gpath[len - 1] == '/';
     if (int e = path::resolve(gpath, true, hp)) return Sys::fail(e);
+    if (sandbox::host_path_denied(hp, write)) return Sys::fail(d::EPERM_);
     held = open(hp, O_PATH | O_NOFOLLOW | O_CLOEXEC | (dir_only ? O_DIRECTORY : 0));
     if (held < 0) return Sys::fail(d::err(errno));
   }
-  Sys r = quarantine_attr(held, call & 1, args);
+  Sys r = quarantine_attr(held, write, args);
   close(held);
   return r;
 }

@@ -49,6 +49,7 @@
 #include "../../kernel/diskimage.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
+#include "../../kernel/sandbox.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/trap.h"
 
@@ -1061,6 +1062,58 @@ static void test_eject_and_boot(const std::string& top) {
   check(!exists(volumes + "/.idroid-detach-4244-3"), "boot removes an eject cut short with no list");
 }
 
+// Two Mac apps with the same guest UID. Only the first owns the download.
+static void test_quarantine_container(const std::string& top) {
+  const std::string root = top + "/root";
+  path::set_root(root.c_str());
+  std::string dir = root;
+  for (const char* part : {"/Users", "/u", "/Library", "/Containers", "/app.one", "/Data"}) {
+    dir += part;
+    if (mkdir(dir.c_str(), 0755) && errno != EEXIST) fatal("mkdir %s: %s", dir.c_str(), strerror(errno));
+  }
+  put_file(dir + "/download", 1);
+  sandbox::init();
+  const bool was_mac = darwin::g_macos_ssv;
+  darwin::g_macos_ssv = true;
+  const auto uid = proc::cred().euid;
+  proc::cred().euid = 501;
+  if (!proc::set_container(0, "/Users/u/Library/Containers/app.one/Data")) fatal("set first container");
+
+  char file[1024] = "/Users/u/Library/Containers/app.one/Data/download";
+  char wire[] = "q/0081;00000000;;";
+  auto write_record = [&] {
+    uint64_t args[] = {reinterpret_cast<uint64_t>(file), sizeof wire, reinterpret_cast<uint64_t>(wire)};
+    return trap::quarantine_file(81, reinterpret_cast<uint64_t>(args)).err;
+  };
+  auto read_record = [&] {
+    uint64_t size = sizeof wire;
+    char data[sizeof wire] = {};
+    uint64_t args[] = {reinterpret_cast<uint64_t>(file), reinterpret_cast<uint64_t>(&size),
+                       reinterpret_cast<uint64_t>(data)};
+    int e = trap::quarantine_file(80, reinterpret_cast<uint64_t>(args)).err;
+    if (!e) check(size == sizeof data && !memcmp(data, "q/0081;00000000;;", sizeof data),
+                  "quarantine read returns the original download record");
+    return e;
+  };
+  check(!write_record() && !read_record(), "quarantine read and write in the app's own container");
+  char token[sandbox::kMaxTokenLen] = {};
+  check(!sandbox::issue_extension("com.apple.app-sandbox.read", 0, file, 0, proc::self_pid(), token, sizeof token),
+        "issue a read-only extension for the download");
+  if (!proc::set_container(0, "/Users/u/Library/Containers/app.two/Data")) fatal("set second container");
+  wire[5] = '2';
+  check(read_record() == darwin::EPERM_, "deny quarantine read in a sibling container");
+  check(write_record() == darwin::EPERM_, "deny quarantine write in a sibling container");
+  int64_t handle = -1;
+  check(!sandbox::consume_extension(token, strlen(token), &handle) && !read_record(),
+        "a read-only extension permits quarantine reads");
+  check(write_record() == darwin::EPERM_, "a read-only extension does not permit quarantine writes");
+  check(!sandbox::release_extension(handle) && read_record() == darwin::EPERM_,
+        "releasing the extension revokes quarantine reads");
+  proc::set_container(0, nullptr);
+  proc::cred().euid = uid;
+  darwin::g_macos_ssv = was_mac;
+}
+
 int main() {
   shm::init();
   proc::init_first(getpid());  // the guest's process table: in_use looks at it
@@ -1088,6 +1141,7 @@ int main() {
   test_pinned_open(top);
   test_indeterminate_owner(top);
   test_eject_open_directory(top);
+  test_quarantine_container(top);
   std::string rm = std::string("rm -rf '") + top + "'";
   if (system(rm.c_str()) != 0) {}
 
