@@ -2128,8 +2128,8 @@ public final class SettingsActivity extends Activity {
             android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
         }
-        if (Installer.busy()) {  // an IPA unpacked into a root: the deletion would wait for it
-            android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+        if (Installer.busy()) {  // Deletion would wait for the installer worker.
+            android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
             return;
         }
         java.util.List<Device> installed = new java.util.ArrayList<>();
@@ -2155,8 +2155,8 @@ public final class SettingsActivity extends Activity {
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.settings_delete_system_delete, (dialog, which) -> {
                     if (DownloadService.running() || deleting) return;
-                    if (Installer.busy()) {  // an IPA came while the dialog was open
-                        android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+                    if (Installer.busy()) {  // Work started while the dialog was open.
+                        android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
                         return;
                     }
                     deleting = true;
@@ -2847,7 +2847,7 @@ public final class SettingsActivity extends Activity {
             return;
         }
         if (Installer.busy()) {
-            android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+            android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
             return;
         }
         if (Setup.needed(this)) {

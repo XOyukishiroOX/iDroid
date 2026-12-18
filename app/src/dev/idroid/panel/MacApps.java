@@ -24,6 +24,10 @@ final class MacApps {
 
     private MacApps() {}
 
+    static boolean extracting() {
+        return busy.get();
+    }
+
     static void downloads(Activity a) {
         if (IosFiles.macDownloads(a) != null) {
             Uri uri = DocumentsContract.buildDocumentUri(IosFiles.AUTHORITY, IosFiles.MAC_DOWNLOADS + ":");
@@ -49,7 +53,7 @@ final class MacApps {
     }
 
     static void choose(Activity a) {
-        if (busy.get()) {
+        if (extracting()) {
             Toast.makeText(a, R.string.mac_dmg_busy, Toast.LENGTH_SHORT).show();
             return;
         }

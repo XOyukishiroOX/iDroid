@@ -82,6 +82,10 @@ final class Installer {
         return pending.get() > 0;
     }
 
+    static int busyMessage() {
+        return MacApps.extracting() ? R.string.mac_dmg_busy : R.string.settings_delete_system_installing;
+    }
+
     /** `task` on the worker, between its tasks; returns what it returns, once it has run. */
     static <T> T between(java.util.concurrent.Callable<T> task) throws Exception {
         return worker.submit(task).get();
