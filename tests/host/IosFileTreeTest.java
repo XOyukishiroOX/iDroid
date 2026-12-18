@@ -80,6 +80,13 @@ public final class IosFileTreeTest {
             Files.createSymbolicLink(root.resolve("escape-root"), outsideSecret);
             Files.createSymbolicLink(root.resolve("inside-link"), root.resolve("notes.txt"));
 
+            for (String alias : new String[]{".", "/", "notes/..", "sub/../.", "dir//name"}) {
+                try {
+                    IosFileTree.inside(root.toFile(), alias, "mac.downloads:" + alias);
+                    throw new AssertionError("accepted alias " + alias);
+                } catch (FileNotFoundException expected) { }
+            }
+
             Set<String> rootNames = names(IosFileTree.listChildren(root.toFile(), "", "phone.files:"));
             check(!rootNames.contains(".Trash"), ".Trash hidden at root");
             check(!rootNames.contains(".Trashes"), ".Trashes hidden at root");

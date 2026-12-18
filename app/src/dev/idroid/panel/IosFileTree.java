@@ -40,6 +40,13 @@ final class IosFileTree {
 
     /** base/rel, if it stays inside base through links; throws otherwise. */
     static File inside(File base, String rel, String id) throws FileNotFoundException {
+        // A document id must name the root only by its empty path. In particular,
+        // an alias like "folder/.." must not permit deletion of the root.
+        if (!rel.isEmpty()) {
+            for (String part : rel.split("/", -1))
+                if (part.isEmpty() || part.equals(".") || part.equals(".."))
+                    throw new FileNotFoundException("invalid document path: " + id);
+        }
         File f = rel.isEmpty() ? base : new File(base, rel);
         try {
             String b = base.getCanonicalPath();

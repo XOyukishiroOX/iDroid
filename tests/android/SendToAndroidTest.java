@@ -283,6 +283,33 @@ public final class SendToAndroidTest {
         check(IosFiles.localStorageScans.get() == scans + 5, "directory metadata replacement must rescan once");
     }
 
+    private static void testMacDownloads() throws Exception {
+        Path tmp = Files.createTempDirectory("mac-downloads");
+        try {
+            Context c = testContext(tmp.toFile(), new RecordingPrefs());
+            Path root = tmp.resolve("mac/root");
+            Path downloads = root.resolve("Users/darwin/Downloads");
+            Files.createDirectories(downloads);
+            check(IosFiles.macDownloads(c) == null, "unfinished install");
+            Files.createFile(Files.createDirectories(root.resolve("sbin")).resolve("launchd"));
+            check(downloads.toFile().equals(IosFiles.macDownloads(c)), "installed Mac");
+            check("MAC".equals(IosFiles.rootsState(c)), "Mac Downloads in Android picker");
+            check(IosFiles.localStorage(c, Device.MAC) == null, "no iOS export for the Mac");
+
+            Files.delete(downloads);
+            check(IosFiles.rootsState(c).isEmpty(), "removed Downloads");
+            Files.createSymbolicLink(downloads, root);
+            check(IosFiles.macDownloads(c) == null, "redirected Downloads");
+            Files.delete(downloads);
+            Files.delete(downloads.getParent());
+            Files.createDirectories(root.resolve("private/Downloads"));
+            Files.createSymbolicLink(downloads.getParent(), root.resolve("private"));
+            check(IosFiles.macDownloads(c) == null, "redirected home");
+        } finally {
+            deleteTree(tmp);
+        }
+    }
+
     private static void testLocalStorageCache() throws Exception {
         Path tmp = Files.createTempDirectory("ios-local-storage-test");
         try {
@@ -542,6 +569,7 @@ public final class SendToAndroidTest {
     }
 
     public static void main(String[] args) throws Exception {
+        testMacDownloads();
         testLocalStorageCache();
         testCopyDownloadsZeroChurn();
         System.out.println("SendToAndroidTest passed");

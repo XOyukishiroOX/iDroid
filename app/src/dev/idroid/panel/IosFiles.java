@@ -33,7 +33,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * iOS's files in Android's: the folders of the root that hold what the iPhone's user keeps,
+ * Guest files in Android: the folders of the root that hold what the user keeps,
  * as a documents provider, so that Android's Files app and every app's file picker open,
  * save, copy, rename and delete them. As Twoyi's TwoyiDocumentsProvider shows its guest's
  * storage, but with document ids that name a root and a path in it (never a path of this
@@ -46,6 +46,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  *    in iOS's Files app under On My iPhone.
  *  - "iOS user folder": /private/var/mobile, the whole of the iPhone user's home (Media, the
  *    apps' containers): for someone who knows what they move.
+ * On Mac, only the local user's Downloads folder. A file saved there from Android is
+ * immediately available to Finder. No background transfer or external storage permission.
  *
  * Files are this app's own, as every iOS process is a child of it with its uid (README), so
  * nothing is copied or translated: what one side writes the other reads. iOS's apps see a
@@ -56,6 +58,8 @@ public final class IosFiles extends DocumentsProvider {
     static final String AUTHORITY = "dev.idroid.panel.files";
 
     private static final String FILES = "files", MOBILE = "mobile";
+    private static final String DOWNLOADS = "downloads";
+    static final String MAC_DOWNLOADS = rootId(Device.MAC, DOWNLOADS);
     // Root ids: DEVICE.KIND, as "phone.files"; document ids: ROOT:PATH, as "phone.files:Notes/a.txt".
     private static final String LOCAL_STORAGE = "group.com.apple.FileProvider.LocalStorage";
     private static final String METADATA = ".com.apple.mobile_container_manager.metadata.plist";
@@ -245,7 +249,7 @@ public final class IosFiles extends DocumentsProvider {
     }
 
     /** The iOS device a root id names, if it is installed; null otherwise (never the current one instead). */
-    private Device device(String root) {
+    private Device iosDevice(String root) {
         int dot = root.indexOf('.');
         if (dot < 0) return null;
         for (Device d : Device.values())
@@ -254,8 +258,21 @@ public final class IosFiles extends DocumentsProvider {
         return null;
     }
 
+    // fwprep creates this directory on install and repair. Never follow a relocated
+    // Downloads (or a link in its parents) into another part of the guest.
+    static File macDownloads(Context c) {
+        if (!Device.MAC.installed(c)) return null;
+        File dir = new File(Device.MAC.home(c), "root/Users/darwin/Downloads");
+        if (!dir.isDirectory()) return null;
+        File files = c.getFilesDir();
+        for (File path = dir; !files.equals(path); path = path.getParentFile())
+            if (path == null || java.nio.file.Files.isSymbolicLink(path.toPath())) return null;
+        return dir;
+    }
+
     private File base(String root) {
-        Device d = device(root);
+        if (MAC_DOWNLOADS.equals(root)) return macDownloads(getContext());
+        Device d = iosDevice(root);
         if (d == null) return null;
         String kind = root.substring(root.indexOf('.') + 1);
         if (FILES.equals(kind)) return localStorage(getContext(), d);
@@ -297,6 +314,7 @@ public final class IosFiles extends DocumentsProvider {
             File storage = d == resolvedDevice ? resolvedStorage : localStorage(c, d);
             b.append(d.name()).append(storage != null ? "+" : "-");
         }
+        if (macDownloads(c) != null) b.append(Device.MAC.name());
         return b.toString();
     }
 
@@ -325,6 +343,9 @@ public final class IosFiles extends DocumentsProvider {
             if (files != null) addRoot(c, d, FILES, R.string.files_root_files, R.string.files_root_files_summary, files);
             addRoot(c, d, MOBILE, R.string.files_root_mobile, R.string.files_root_mobile_summary, mobile(ctx, d));
         }
+        File downloads = macDownloads(ctx);
+        if (downloads != null) addRoot(c, Device.MAC, DOWNLOADS, R.string.files_mac_downloads,
+                R.string.files_mac_downloads_summary, downloads);
         c.setNotificationUri(ctx.getContentResolver(), DocumentsContract.buildRootsUri(AUTHORITY));
         return c;
     }
@@ -388,10 +409,14 @@ public final class IosFiles extends DocumentsProvider {
         String name = f.getName();
         if (top) {
             String root = root(id);
-            Device d = device(root);
             Context text = AppLanguage.wrap(getContext());
-            name = (d != null ? d : Device.PHONE).words(text.getString(
-                    root.endsWith("." + FILES) ? R.string.files_root_files : R.string.files_root_mobile)).toString();
+            if (MAC_DOWNLOADS.equals(root)) {
+                name = text.getString(R.string.files_mac_downloads);
+            } else {
+                Device d = iosDevice(root);
+                name = (d != null ? d : Device.PHONE).words(text.getString(
+                        root.endsWith("." + FILES) ? R.string.files_root_files : R.string.files_root_mobile)).toString();
+            }
         }
         row.add(Document.COLUMN_DISPLAY_NAME, name);
         row.add(Document.COLUMN_MIME_TYPE, type);
@@ -434,11 +459,18 @@ public final class IosFiles extends DocumentsProvider {
         File f = file(id);
         if (f.isDirectory()) throw new FileNotFoundException(id + " is a folder");
         int access = ParcelFileDescriptor.parseMode(mode);
+        boolean mac = MAC_DOWNLOADS.equals(root(id));
+        if (mac) {
+            // Creation goes through createDocument. A stale grant must not create
+            // the target of a dangling link or block on a guest pipe.
+            if (!f.isFile()) throw new FileNotFoundException(id);
+            access &= ~ParcelFileDescriptor.MODE_CREATE;
+        }
         if ((access & ParcelFileDescriptor.MODE_WRITE_ONLY) == 0)  // (MODE_READ_WRITE has its bit too)
             return ParcelFileDescriptor.open(f, access);
         // Written: iOS is told when the writer closes it, so a Files window that shows the
         // folder in Android redraws too. Until then the file is being written (writing()).
-        String key = identity(f);
+        String key = mac ? null : identity(f);
         if (key != null) {
             synchronized (WRITERS) {
                 WRITERS.merge(key, 1, Integer::sum);
@@ -453,7 +485,7 @@ public final class IosFiles extends DocumentsProvider {
                                     PLACEHOLDERS.remove(key);  // saved into: no longer only made
                             }
                         }
-                        shared(f);
+                        if (!mac) shared(f);
                         changed(parent(id));
                     });
         } catch (IOException e) {
@@ -520,10 +552,13 @@ public final class IosFiles extends DocumentsProvider {
         }
         String id = id(parentId, f.getName());
         file(id);
+        // ikernel assigns files under /Users/darwin to the Mac user. Leave the
+        // permissions alone and skip SendToAndroid's iOS-only export bookkeeping.
+        boolean mac = MAC_DOWNLOADS.equals(root(id));
         try {
             boolean made = Document.MIME_TYPE_DIR.equals(mimeType) ? f.mkdir() : f.createNewFile();
             if (!made) throw new IOException("not made");
-            String key = f.isFile() ? identity(f) : null;
+            String key = !mac && f.isFile() ? identity(f) : null;
             if (key != null) {
                 synchronized (WRITERS) {
                     PLACEHOLDERS.add(key);
@@ -532,13 +567,14 @@ public final class IosFiles extends DocumentsProvider {
         } catch (IOException e) {
             throw new FileNotFoundException("cannot make " + id + ": " + e.getMessage());
         }
-        shared(f);
+        if (!mac) shared(f);
         changed(parentId);
         return id;
     }
 
     @Override
     public String renameDocument(String id, String displayName) throws FileNotFoundException {
+        if (id.endsWith(":")) throw new FileNotFoundException("a root is not renamed");
         File f = file(id);
         String name = displayName.replace('/', '_');
         String parentId = parent(id), to = id(parentId, name);
