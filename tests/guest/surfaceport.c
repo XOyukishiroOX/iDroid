@@ -34,6 +34,15 @@ int main(int argc, char** argv) {
   if (argc == 3 && strcmp(argv[1], "--child") == 0) {
     return child_check((IOSurfaceID)strtoul(argv[2], NULL, 10));
   }
+  if (argc == 3 && strcmp(argv[1], "--pixels") == 0) {
+    IOSurfaceRef s = IOSurfaceLookup((IOSurfaceID)strtoul(argv[2], NULL, 10));
+    if (!s) return 12;
+    if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL)) return 13;
+    int result = memcmp(IOSurfaceGetBaseAddress(s), "parent", 6) ? 14 : 0;
+    IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+    CFRelease(s);
+    return result;
+  }
 
   int bytes = 4096;
   CFNumberRef size = CFNumberCreate(NULL, kCFNumberIntType, &bytes);
@@ -72,6 +81,21 @@ int main(int argc, char** argv) {
     return 1;
   }
   CFRelease(child_val);
+
+  // GUI apps such as Terminal spawn children with CLOEXEC_DEFAULT. The GPU's
+  // shared surface RAM must still be available after closing guest descriptors.
+  if (IOSurfaceLock(surface, 0, NULL)) return 1;
+  memcpy(IOSurfaceGetBaseAddress(surface), "parent", 6);
+  IOSurfaceUnlock(surface, 0, NULL);
+  posix_spawnattr_t attr;
+  if (posix_spawnattr_init(&attr) || posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT)) return 1;
+  child_argv[1] = (char*)"--pixels";
+  err = posix_spawn(&child, argv[0], NULL, &attr, child_argv, environ);
+  posix_spawnattr_destroy(&attr);
+  if (err || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    printf("CLOEXEC_DEFAULT surface check failed: spawn=%d status=%d\n", err, status);
+    return 1;
+  }
 
   // Verify IOSurfaceSetValues when two keys share the same CFStringRef (OSSerializeBinary ref).
   CFStringRef shared = CFSTR("SharedAttachmentVal");

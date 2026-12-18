@@ -433,6 +433,16 @@ void give_plain(int fd, bool good) {
   ::close(fd);
 }
 
+// spawn's CLOEXEC_DEFAULT closes the low descriptors, and a shell can reuse
+// their numbers for unrelated files before its first GPU call.
+int prefer_private(int fd) {
+  if (fd >= fileport::kPrivate) return fd;
+  const int high = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  if (high < 0) return fd;
+  ::close(fd);
+  return high;
+}
+
 int take_plain() {
   int fd;
   {
@@ -446,13 +456,7 @@ int take_plain() {
     fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     // A low fd can serve this call but cannot be cached across spawn's CLOEXEC_DEFAULT.
-    if (fd < fileport::kPrivate) {
-      const int high = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
-      if (high >= 0) {
-        ::close(fd);
-        fd = high;
-      }
-    }
+    fd = prefer_private(fd);
     g_plain_all.push_back(fd);
   }
   if (connect_host(fd)) return fd;
@@ -751,6 +755,14 @@ void reset_after_fork() {
   new (&g_plain_lock) std::mutex();
   close_plain();  // also called on execve without a fork
   new (&g_ram_lock) std::mutex();
+  // A child may have inherited a lookup in progress, or a low descriptor
+  // when the high range was full. Drop those before spawn's file actions.
+  // Existing IOSurface mappings do not depend on keeping this fd open.
+  if (g_ram_fd < fileport::kPrivate) {
+    if (g_ram_fd >= 0) ::close(g_ram_fd);
+    g_ram_fd = -1;
+    g_ram_size = 0;
+  }
   new (&g_calls_lock) std::mutex();
   g_calls = {};
   if (g_host.empty()) {
@@ -977,8 +989,8 @@ bool surface_ram(int* fd, uint64_t* size) {
       std::vector<uint8_t> bytes;
       int file = -1;
       if (exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 && rp.out[0] != 0) {
-        g_ram_fd = file;
         g_ram_size = rp.out[0];
+        g_ram_fd = prefer_private(file);
       } else if (file >= 0) {
         ::close(file);
       }
