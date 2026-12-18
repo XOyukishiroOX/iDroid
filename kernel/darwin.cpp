@@ -211,7 +211,7 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow, 
   if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
   if (g_macos_ssv && (flags & UF_TRACKED_)) {
     uint32_t old = 0;
-    get_guest_flags(host_path, fd, follow, &old);
+    uint32_t before = get_guest_flags(host_path, fd, follow, &old);
     if (!document) document = old;
     if (!document) {
       if (int e = new_document_id(&document)) return e;
@@ -222,8 +222,11 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow, 
                            : lsetxattr(host_path, kDocumentAttr, &document, sizeof document, 0);
       if (r) return err(errno);
     }
+    // Changing just the ID must have a single commit point. A second
+    // (redundant) write could fail after the ID had already changed.
+    if (before == flags) return 0;
   }
-  if (flags == 0) {
+  if (flags == 0 && !g_macos_ssv) {
     if (fd >= 0) fremovexattr(fd, kFlagsAttr);
     else if (follow) removexattr(host_path, kFlagsAttr);
     else lremovexattr(host_path, kFlagsAttr);
@@ -232,7 +235,7 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow, 
   r = fd >= 0 ? fsetxattr(fd, kFlagsAttr, &flags, 4, 0)
               : (follow ? setxattr(host_path, kFlagsAttr, &flags, 4, 0)
                         : lsetxattr(host_path, kFlagsAttr, &flags, 4, 0));
-  if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
+  if (r != 0 && (g_macos_ssv || (errno != ENOTSUP && errno != EOPNOTSUPP))) return err(errno);
   return 0;
 }
 

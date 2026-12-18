@@ -111,6 +111,8 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap,
 // the file is outside the guest's root (pipes, sockets, the host's device nodes).
 int32_t volume_dev(const char* host_path, bool* at_root = nullptr);
 int32_t volume_dev(int fd);
+Sys rename_files(const char* from, const char* to, unsigned flags);
+bool volume_root(const char* guest);
 // Prefix for the physical spelling of a Mac firmlink, or nullptr.
 const char* firmlink_mount(const char* guest);
 

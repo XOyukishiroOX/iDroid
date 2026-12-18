@@ -18,6 +18,18 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static int listed_root(const char* path, const char* name) {
+  DIR* dir = opendir(path);
+  if (!dir) return 0;
+  int ok = 0;
+  struct dirent* e;
+  while ((e = readdir(dir))) {
+    if (!strcmp(e->d_name, name)) { ok = e->d_ino == 2; break; }
+  }
+  closedir(dir);
+  return ok;
+}
+
 // revisiond opens the root of the document's volume by object ID, before
 // any directory listing could have recorded that ID in the inode cache.
 static int volume_root(void) {
@@ -110,7 +122,7 @@ static int renamed_hint(const char* dir) {
 }
 
 int main(void) {
-  int root = volume_root();
+  int root = volume_root() && listed_root("/", ".") && listed_root("/", "..") && listed_root("/usr", "..");
   printf("open volume root by id: %s\n", root ? "found" : "lost");
   const char* dir = "/tmp/bigdir";
   enum { kFiles = 700 };

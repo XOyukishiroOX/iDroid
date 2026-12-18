@@ -475,6 +475,18 @@ constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptCmnExtended = 0x20, kFsoptUtimesN
 constexpr uint32_t kCmnExtRelPath = 0x4, kCmnExtNoFirmlinkPath = 0x20,
                    kCmnExtRealDev = 0x40, kCmnExtRealFsid = 0x80;
 
+// The caller holds the inode stripe. Older Data trees may already have
+// UF_TRACKED set without an ID. Allocate once, even on the first lookup.
+int document_flags(int fd, uint32_t* flags, uint32_t* id) {
+  *flags = d::get_guest_flags(nullptr, fd, true, id);
+  if (!(*flags & d::UF_TRACKED_) || *id) return 0;
+  char file[32];
+  path::format_proc_self_fd(file, sizeof file, fd);
+  if (int e = d::set_guest_flags(file, -1, *flags)) return e;
+  *flags = d::get_guest_flags(nullptr, fd, true, id);
+  return *id ? 0 : d::EIO_;
+}
+
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
                    uint64_t size, uint64_t options, int fd = -1, bool dir_only = false, bool listed = false) {
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
@@ -485,6 +497,17 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
        vol, dir, file, al[5], (unsigned long long)options, (unsigned long long)size);
   const bool nofollow = !dir_only && (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
+  // A name can be replaced between stat and the document ID query. Pin
+  // the same inode for both, including no-follow bulk directory entries.
+  struct Pin {
+    int fd = -1;
+    ~Pin() { if (fd >= 0) close(fd); }
+  } pin;
+  if (fd < 0 && d::g_macos_ssv && (common & 0x100000)) {
+    pin.fd = open(host_path, O_PATH | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0));
+    if (pin.fd < 0) return Sys::fail(d::err(errno));
+    fd = pin.fd;
+  }
   struct stat st;
   int r = fd >= 0 ? fstat(fd, &st) : nofollow ? lstat(host_path, &st) : stat(host_path, &st);
   if (r != 0) return Sys::fail(d::err(errno));
@@ -543,8 +566,14 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   Mount mnt = mount_of(guest_path);
   bool sealed_sys = strcmp(mnt.on, "/") == 0 && d::is_macos_sealed_guest_path(guest_path);
   if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
-  // A volume's root directory is object 2 (its parent 1), as on APFS: callers walk up
-  // through parent ids until they meet it.
+  uint32_t flags = 0, document = 0;
+  if (d::g_macos_ssv && (rc & 0x100000)) {
+    AttrHold hold(st);
+    if (int e = document_flags(fd, &flags, &document)) return Sys::fail(e);
+  } else if (rc & 0x40000) {
+    flags = d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !nofollow);
+  }
+  // Translate the root ID only after taking locks on the real inode.
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
   if (vol_root)
     st.st_ino = 2;
@@ -570,13 +599,6 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         }
       }
     }
-  }
-  uint32_t flags = 0, document = 0;
-  if (d::g_macos_ssv && (rc & 0x100000)) {
-    AttrHold hold(st);
-    flags = d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !nofollow, &document);
-  } else if (rc & 0x40000) {
-    flags = d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !nofollow);
   }
   auto ts = [&](const struct timespec& t) { int64_t v[2] = {t.tv_sec, t.tv_nsec}; o.put(v, 16); };
   for (int b = 0; b < 31; ++b) {
@@ -739,12 +761,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     const bool strip = mnt.on[1] && !firmlink_mount(guest_path);
     const char* rel = vol_root ? "/" : guest_path + (strip ? strlen(mnt.on) : 0);
     size_t len = strlen(rel) + 1;
-    if (len > kDarwinPathMax) return Sys::fail(d::ENAMETOOLONG_);
+    if (len > path::kMax) return Sys::fail(d::ENAMETOOLONG_);
     o.ref(rel, static_cast<uint32_t>(len));
   }
   if (ext & kCmnExtNoFirmlinkPath) {
     const char* prefix = firmlink_mount(guest_path);
-    char full[kDarwinPathMax];
+    // A valid guest path can grow past MAXPATHLEN when expanded.
+    char full[path::kMax + sizeof "/System/Volumes/Data"];
     int n = snprintf(full, sizeof full, "%s%s", prefix ? prefix : "", guest_path);
     if (n < 0 || static_cast<size_t>(n) >= sizeof full) return Sys::fail(d::ENAMETOOLONG_);
     o.ref(full, n + 1);
@@ -831,7 +854,8 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
       if (uid && (uid != st.st_uid || ((flags.desired ^ flags.actual) & 0xffff0000u)))
         return Sys::fail(d::EPERM_);
     }
-    if (!cas || (flags.actual == flags.expected && flags.actual != flags.desired)) {
+    if (!cas || (flags.actual == flags.expected &&
+                 (flags.actual != flags.desired || (d::g_macos_ssv && (flags.desired & d::UF_TRACKED_))))) {
       if (int e = d::set_guest_flags(file, -1, flags.desired)) return Sys::fail(e);
     }
   }
@@ -839,6 +863,8 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
   if (cas && !copy_out(arg, &flags, sizeof flags)) return Sys::fail(d::EFAULT_);
   return Sys::ok();
 }
+
+}  // namespace
 
 // A document ID follows an ordinary move. A safe save instead replaces
 // the contents behind an existing name: NSData uses rename, NSFileVersion
@@ -882,9 +908,8 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
       struct stat now;
       return !lstat(path, &now) && now.st_ino == st.st_ino && now.st_dev == st.st_dev;
     }
-    void read() { flags = d::get_guest_flags(proc, -1, true, &id); }
+    int read() { return document_flags(fd, &flags, &id); }
     int set_id(uint32_t next) const {
-      if (id == next) return 0;
       uint32_t updated = next ? flags | d::UF_TRACKED_ : flags & ~d::UF_TRACKED_;
       return d::set_guest_flags(proc, -1, updated, true, next);
     }
@@ -896,18 +921,25 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
   if (!src.regular() || !dst.regular() || src.st.st_ino == dst.st.st_ino || volume_dev(from) != volume_dev(to))
     return perform();
   AttrHold hold(src.st, &dst.st);
-  src.read();
-  dst.read();
-  if ((!dst.id && !swap) || src.id == dst.id || !src.at(from) || !dst.at(to)) return perform();
-  Sys result = perform();
-  if (result.err || !src.at(to) || (swap && !dst.at(from))) return result;
-  // The data has already moved. Do not report a failed rename or retry
-  // the exchange if the filesystem cannot store the metadata.
-  int e = src.set_id(dst.id);
-  if (!e) e = dst.set_id(swap ? src.id : 0);
-  if (e) ILOG(kMissing, "rename: preserving document ID failed with errno %d", e);
+  if (int e = src.read()) return Sys::fail(e);
+  if (int e = dst.read()) return Sys::fail(e);
+  if ((!dst.id && !swap) || src.id == dst.id) return perform();
+  if (!src.at(from) || !dst.at(to)) return Sys::fail(d::EAGAIN_);
+
+  // Stage both IDs before moving either name. On an error, restore the
+  // pinned originals while readers are still excluded by the inode locks.
+  if (int e = src.set_id(dst.id)) return Sys::fail(e);
+  const int e = dst.set_id(swap ? src.id : 0);
+  Sys result = e ? Sys::fail(e) : perform();
+  if (result.err) {
+    int undo_dst = e ? 0 : dst.set_id(dst.id);
+    int undo_src = src.set_id(src.id);
+    if (undo_dst || undo_src) return Sys::fail(d::EIO_);
+  }
   return result;
 }
+
+namespace {
 
 // setattrlist, fsetattrlist and setattrlistat, in the order of XNU's setattrlist_internal:
 // the file is found first, then the list is validated and the buffer unpacked, the caller
@@ -1490,6 +1522,14 @@ bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
     }
   }
   return lookup_local_inode_path(fsid, ino, out, cap);
+}
+
+bool volume_root(const char* guest) {
+  int count;
+  const Mount* ms = active_mounts(&count);
+  for (int i = 0; i < count; ++i)
+    if (!strcmp(ms[i].on, guest)) return true;
+  return false;
 }
 
 int32_t volume_dev(const char* host_path, bool* at_root) {
@@ -2171,8 +2211,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
                                  kFsoptNoFollow | kFsoptCmnExtended | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/), -1, false,
                                  /*listed=*/true);
+          if (r.err && r.err != d::ENOENT_) {
+            lseek(dfd, pos, SEEK_SET);
+            *out = count ? Sys::ok(count) : r;
+            return true;
+          }
           uint32_t len = 0;
-          memcpy(&len, rec, 4);
+          if (!r.err) memcpy(&len, rec, 4);
           // Records are 8-byte aligned and their length includes the padding (fts walks
           // them by length).
           uint64_t adv = (len + 7) & ~7ull;

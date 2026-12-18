@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -82,6 +83,63 @@ static void rm_rf(const std::string& p) {
   } else {
     unlink(p.c_str());
   }
+}
+
+// Fail exactly one of the descriptor-pinned metadata writes. Stick to
+// the real filesystem for all other writes, including rollback.
+static int fail_write;
+extern "C" int __wrap_setxattr(const char* path, const char* key, const void* data, size_t size, int flags) {
+  if (fail_write && !strncmp(path, "/proc/self/fd/", 14) && !--fail_write) {
+    errno = ENOSPC;
+    return -1;
+  }
+  return syscall(SYS_setxattr, path, key, data, size, flags);
+}
+
+static void save_checks(const std::string& dir) {
+  const auto a = dir + "/staged", b = dir + "/saved";
+  int src = open(a.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+  int dst = open(b.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+  auto id = [](int fd) {
+    uint32_t value;
+    darwin::get_guest_flags(nullptr, fd, true, &value);
+    return value;
+  };
+  auto at = [](int fd, const std::string& path) {
+    struct stat st{}, named{};
+    return !fstat(fd, &st) && !stat(path.c_str(), &named) && st.st_ino == named.st_ino;
+  };
+  check(src >= 0 && dst >= 0 && !darwin::set_guest_flags(nullptr, dst, darwin::UF_TRACKED_),
+        "prepare a tracked destination and untracked replacement");
+  uint32_t original = id(dst);
+  for (int write : {1, 2, 3}) {
+    fail_write = write;
+    auto result = trap::rename_files(a.c_str(), b.c_str(), 0);
+    fail_write = 0;
+    check(result.err == darwin::ENOSPC_ && at(src, a) && at(dst, b) && !id(src) && id(dst) == original,
+          "a failed metadata write leaves both names and revision IDs intact");
+  }
+  check(!darwin::set_guest_flags(nullptr, src, darwin::UF_TRACKED_), "track both sides of exchange");
+  uint32_t other = id(src);
+  fail_write = 2;
+  auto result = trap::rename_files(a.c_str(), b.c_str(), 2);
+  fail_write = 0;
+  check(result.err == darwin::ENOSPC_ && other && other != original && id(src) == other && id(dst) == original &&
+            at(src, a) && at(dst, b), "second exchange write failure rolls back the first");
+  check(trap::rename_files(a.c_str(), b.c_str(), 2 | 4).err && at(src, a) && at(dst, b) &&
+            id(src) == other && id(dst) == original, "host rename failure rolls back both IDs");
+  check(!trap::rename_files(a.c_str(), b.c_str(), 2).err && at(src, b) && at(dst, a) &&
+            id(src) == original && id(dst) == other, "exchange commits both IDs at the original names");
+  const uint32_t tracked = darwin::UF_TRACKED_;
+  check(!darwin::set_guest_flags(nullptr, dst, 0) &&
+            !syscall(SYS_fremovexattr, dst, "user.idroid.docid") &&
+            !syscall(SYS_fsetxattr, dst, "user.idroid.flags", &tracked, sizeof tracked, 0) && !id(dst) &&
+            !trap::rename_files(b.c_str(), a.c_str(), 0).err && id(src) && id(src) != original && !id(dst),
+        "replacement repairs a legacy tracked file with no ID");
+  close(src);
+  close(dst);
+  unlink(a.c_str());
+  unlink(b.c_str());
 }
 
 int main() {
@@ -457,6 +515,7 @@ int main() {
     };
     check(!recover(kSystem, download), "Mac home is not an iOS search root");
     darwin::g_macos_ssv = true;
+    save_checks(root3_s + "/Users/darwin/Downloads");
     check(recover(kData, download) && !recover(kSystem, download), "cold Mac Downloads bookmark on Data only");
     check(trap::volume_dev((root3_s + "/private/var/folders").c_str()) == kData &&
               trap::volume_dev((root3_s + "/Users2").c_str()) == kSystem &&

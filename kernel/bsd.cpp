@@ -1455,7 +1455,7 @@ Sys do_getdirentries64(const uint64_t* a) {
   // without it there is nothing to put a listed entry under, and no table to fill.
   char dir[path::kMax];
   if (n > 0 && fd_guest_path(static_cast<int>(a[0]), dir)) {
-    const uint8_t* block = gp<const uint8_t>(a[1]);
+    uint8_t* block = gp<uint8_t>(a[1]);
     const int32_t fsid = volume_dev(static_cast<int>(a[0]));
     char g[path::kMax];
     const size_t dlen = (dir[0] == '/' && dir[1] == '\0') ? 0 : strlen(dir);
@@ -1465,14 +1465,31 @@ Sys do_getdirentries64(const uint64_t* a) {
       const size_t base_len = dlen + 1;
       size_t at = 0;
       bsd_fd::Listed e;
-      while (bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) {
-        // "." and ".." are the folder itself and its parent, not entries of it: a path built
-        // from one names a folder other than the one the id is kept under.
-        if (!e.namlen || bsd_fd::listed_is_dot(e)) continue;
+      const uint64_t root_id = 2;
+      while (at < static_cast<size_t>(n)) {
+        size_t record = at;
+        if (!bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) break;
+        if (!e.namlen) continue;
+        if (bsd_fd::listed_is_dot(e)) {
+          // Match stat(".") and stat(".."), even at the guest root.
+          bool root = volume_root(dir);
+          if (e.namlen == 2 && dlen) {
+            char* slash = strrchr(dir, '/');
+            root = slash == dir;
+            if (slash && !root) {
+              *slash = 0;
+              root = volume_root(dir);
+              *slash = '/';
+            }
+          }
+          if (root) memcpy(block + record, &root_id, sizeof root_id);
+          continue;
+        }
         if (base_len + e.namlen < sizeof g) {
           memcpy(g + base_len, e.name, e.namlen);
           g[base_len + e.namlen] = '\0';
-          note_inode_path(fsid, e.ino, g);
+          if (volume_root(g)) memcpy(block + record, &root_id, sizeof root_id);
+          else note_inode_path(fsid, e.ino, g);
         }
       }
     }
