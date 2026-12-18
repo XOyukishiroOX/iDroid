@@ -108,6 +108,9 @@ int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, ui
 // the existing one. UF_TRACKED and ATTR_CMN_DOCUMENT_ID: Darwin sys/stat.h, sys/attr.h.
 inline constexpr uint32_t UF_TRACKED_ = 0x40;
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow = true);
+// The caller holds the inode stripe for the whole comparison and update.
+int compare_guest_flags(const char* file, uint32_t uid, uint32_t owner, uint32_t expected,
+                        uint32_t desired, uint32_t* actual);
 int stage_guest_flags(const char* proc, uint32_t flags, uint32_t id, uint32_t next);
 int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
                      uint32_t* document, bool finish = false);

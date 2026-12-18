@@ -855,20 +855,10 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
   }
   {
     AttrHold hold(st);
-    if (cas) {
-      if (d::g_macos_ssv) {
-        if (int e = d::read_guest_flags(file, -1, true, &flags.actual, nullptr)) return Sys::fail(e);
-      } else {
-        flags.actual = d::get_guest_flags(file, -1);
-      }
-      const auto uid = proc::cred().euid;
-      if (uid && (uid != st.st_uid || ((flags.desired ^ flags.actual) & 0xffff0000u)))
-        return Sys::fail(d::EPERM_);
-    }
-    if (!cas || (flags.actual == flags.expected &&
-                 (flags.actual != flags.desired || (d::g_macos_ssv && (flags.desired & d::UF_TRACKED_))))) {
-      if (int e = d::set_guest_flags(file, -1, flags.desired)) return Sys::fail(e);
-    }
+    int e = cas ? d::compare_guest_flags(file, proc::cred().euid, st.st_uid,
+                                         flags.expected, flags.desired, &flags.actual)
+                : d::set_guest_flags(file, -1, flags.desired);
+    if (e) return Sys::fail(e);
   }
   // Report the previous flags on both a match and a mismatch.
   if (cas && !copy_out(arg, &flags, sizeof flags)) return Sys::fail(d::EFAULT_);
@@ -876,6 +866,26 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
 }
 
 }  // namespace
+
+// Unlink must not let a new inode take a name between staging and rename.
+// Finish interrupted saves first while the original name is still visible
+// through /proc/self/fd, including when another process keeps the file open.
+Sys unlink_file(const char* name) {
+  if (!d::g_macos_ssv) return host(path::unlink_file(name));
+  AttrHold order(name, name);
+  int fd = open(name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return Sys::fail(d::err(errno));
+  struct stat st;
+  int e = fstat(fd, &st) ? d::err(errno) : 0;
+  if (!e && S_ISREG(st.st_mode)) {
+    AttrHold hold(st);
+    uint32_t flags;
+    e = d::read_guest_flags(nullptr, fd, true, &flags, nullptr, true);
+  }
+  close(fd);
+  if (e) return Sys::fail(e);
+  return host(path::unlink_file(name));
+}
 
 // A document ID follows an ordinary move. A safe save instead replaces
 // the contents behind an existing name: NSData uses rename, NSFileVersion
@@ -1715,7 +1725,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
-      *out = host(rmd ? rmdir(hp) : path::unlink_file(hp));
+      *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {

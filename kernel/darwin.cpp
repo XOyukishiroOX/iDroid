@@ -250,6 +250,15 @@ static int write_flags(const char* host_path, int fd, bool follow, FileFlags val
   return 0;
 }
 
+int compare_guest_flags(const char* file, uint32_t uid, uint32_t owner, uint32_t expected,
+                        uint32_t desired, uint32_t* actual) {
+  if (int e = read_guest_flags(file, -1, true, actual, nullptr)) return e;
+  if (uid && (uid != owner || ((desired ^ *actual) & 0xffff0000u))) return EPERM_;
+  if (*actual != expected) return 0;
+  if (*actual == desired && !(g_macos_ssv && (desired & UF_TRACKED_))) return 0;
+  return set_guest_flags(file, -1, desired);
+}
+
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) {
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   struct ::stat st;

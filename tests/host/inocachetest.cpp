@@ -88,7 +88,7 @@ static void rm_rf(const std::string& p) {
 
 // Fail exactly one of the descriptor-pinned metadata writes. Stick to
 // the real filesystem for all other writes, including rollback.
-static int fail_write, fail_read, kill_write;
+static int fail_write, fail_read, kill_write, stop_write;
 extern "C" ssize_t __wrap_getxattr(const char* path, const char* key, void* data, size_t size) {
   if (fail_read && !strncmp(path, "/proc/self/fd/", 14) && !--fail_read) {
     errno = EIO;
@@ -102,7 +102,10 @@ extern "C" int __wrap_setxattr(const char* path, const char* key, const void* da
     return -1;
   }
   int r = syscall(SYS_setxattr, path, key, data, size, flags);
-  if (!r && kill_write && !strncmp(path, "/proc/self/fd/", 14) && !--kill_write) kill(getpid(), SIGKILL);
+  if (!r && !strncmp(path, "/proc/self/fd/", 14)) {
+    if (kill_write && !--kill_write) kill(getpid(), SIGKILL);
+    if (stop_write && !--stop_write) raise(SIGSTOP);
+  }
   return r;
 }
 
@@ -186,6 +189,61 @@ static void save_checks(const std::string& dir) {
   check(!syscall(SYS_fremovexattr, dst, "user.idroid.docid") && !id(dst) &&
             !trap::rename_files(b.c_str(), a.c_str(), 0).err && id(src) && id(src) != original && !id(dst),
         "replacement repairs a legacy tracked file with no ID");
+  close(dst);
+  dst = src;
+  check(!trap::rename_files(a.c_str(), b.c_str(), 0).err && at(dst, b), "return tracked file to saved name");
+  original = id(dst);
+  src = open(a.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+  check(src >= 0 && interrupt(0, 2) && !trap::unlink_file(a.c_str()).err && !id(src) &&
+            id(dst) == original, "an open abandoned temporary stays untracked after unlink");
+  close(src);
+  src = open(a.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+  check(src >= 0 && !darwin::read_guest_flags(nullptr, dst, true, &old_flags, &old_id, true),
+        "prepare concurrent save and unlink");
+  pid_t saver = fork();
+  if (!saver) {
+    stop_write = 2;
+    _exit(trap::rename_files(a.c_str(), b.c_str(), 0).err ? 1 : 0);
+  }
+  int status = 0;
+  bool paused = saver > 0 && waitpid(saver, &status, WUNTRACED) == saver && WIFSTOPPED(status);
+  check(paused, "stop after staging both names");
+  if (paused) {
+    int ready[2];
+    if (pipe(ready)) abort();
+    pid_t remover = fork();
+    if (!remover) {
+      close(ready[0]);
+      if (write(ready[1], "!", 1) != 1) _exit(1);
+      auto removed = trap::unlink_file(a.c_str());
+      int fresh = open(a.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+      _exit(removed.err == darwin::ENOENT_ && fresh >= 0 ? 0 : 1);
+    }
+    close(ready[1]);
+    char c;
+    bool started = read(ready[0], &c, 1) == 1;
+    close(ready[0]);
+    usleep(20000);
+    bool blocked = started && waitpid(remover, &status, WNOHANG) == 0;
+    kill(saver, SIGCONT);
+    check(waitpid(saver, &status, 0) == saver && WIFEXITED(status) && !WEXITSTATUS(status),
+          "resume the staged replacement");
+    check(blocked && waitpid(remover, &status, 0) == remover && WIFEXITED(status) && !WEXITSTATUS(status) &&
+              at(src, b) && !at(src, a) && id(src) == original && !id(dst),
+          "concurrent unlink and recreation cannot substitute the staged file");
+  }
+  darwin::g_macos_ssv = false;
+  int ios = open(a.c_str(), O_RDWR);
+  char proc[32];
+  path::format_proc_self_fd(proc, sizeof proc, ios);
+  check(ios >= 0 && !darwin::set_guest_flags(nullptr, ios, 0x20), "prepare iOS flags");
+  fail_read = 1;
+  int e = darwin::compare_guest_flags(proc, 0, 0, 0, 0x10, &old_flags);
+  fail_read = 0;
+  check(e == darwin::EIO_ && darwin::get_guest_flags(nullptr, ios) == 0x20,
+        "failed iOS flag comparison cannot match zero or overwrite existing flags");
+  darwin::g_macos_ssv = true;
+  close(ios);
   close(src);
   close(dst);
   unlink(a.c_str());
