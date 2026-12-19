@@ -83,8 +83,11 @@ const Mount kMounts[] = {
 // registry does not have. The OS cryptex is a directory of the Preboot volume, so its mount
 // names that volume's device, which fwprep publishes as disk0s1s3.
 constexpr char kMacPreboot[] = "/System/Volumes/Preboot";
-// Some Mac clients cache case sensitivity by fsid. An explicitly selected
-// casefold subtree gets its own filesystem identity, backed by Data's disk.
+// Some Mac clients cache case sensitivity by fsid. This directory mount
+// has a separate identity, but no second block device. Use its backing
+// directory as the source. Reusing Data's disk name for both writable
+// mounts makes CoreFoundation intermittently lose the volume while
+// resolving nested file URLs (EIO in Launch Services).
 char g_fold_mount[1024];
 size_t g_fold_len;
 constexpr Mount kMacData = {"/System/Volumes/Data", "apfs", "/dev/disk0s1s2",
@@ -98,7 +101,7 @@ const Mount kMacMounts[] = {
     // fwprep's iSC container publishes this as a separate, writable APFS volume.
     {"/System/Volumes/Hardware", "apfs", "/dev/disk0s2s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000005},
     // Last, omitted unless configured before the first guest process.
-    {g_fold_mount, "apfs", kMacData.from, kMacData.flags, 0x1000006},
+    {g_fold_mount, "apfs", g_fold_mount, kMacData.flags, 0x1000006},
 };
 
 // Volumes attached at run time (disk images, kernel/diskimage.cpp): shared by every
