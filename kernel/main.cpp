@@ -62,7 +62,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
-          "[--bluetooth-socket PATH] "
+          "[--bluetooth-socket PATH] [--mapping-locks] "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
           "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
@@ -107,6 +107,7 @@ int main(int argc, char** argv) {
   const char* gpu_record = nullptr;
   const char* gpu_host = nullptr;
   const char* scratch = nullptr;
+  bool mapping_locks = false;
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
@@ -227,6 +228,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
     else if (!strcmp(argv[i], "--sileo")) sileo_enabled = true;
     else if (!strcmp(argv[i], "--tweaks")) proc::g_tweaks_enabled = true;
+    else if (!strcmp(argv[i], "--mapping-locks")) mapping_locks = true;
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();
@@ -376,7 +378,7 @@ int main(int argc, char** argv) {
   proc::load_tweak_daemons();
   fileport::init();
   if (darwin::g_macos_ssv) tcp_endpoints::init();
-  memobj::init();
+  memobj::init(mapping_locks);
   iosurface::init();
   iokit::init_input();
   // A GPU device recorded on a host: the accelerator Metal finds answers for it.

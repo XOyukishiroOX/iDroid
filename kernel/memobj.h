@@ -16,7 +16,9 @@
 namespace idroid::memobj {
 
 // Creates the shared table (first process, before any fork).
-void init();
+// Enable the optional mapping probe only on local Linux filesystems where
+// flock lifetime follows the open file description held by mmap.
+void init(bool mapping_locks = false);
 
 // A memory entry port's kobject data: the entry's index, and above it the protections the
 // port does not give, as XNU's named entry keeps a protection of its own: an entry made read

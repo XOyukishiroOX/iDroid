@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
@@ -93,6 +94,7 @@ struct Table {
   std::atomic<int32_t> dead_entries;           // used entries with ports == 0
   std::atomic<int32_t> dead_collect_at;        // collect when `dead_entries` reaches this
   int32_t collect_owner_pid;
+  std::atomic<bool> mapping_locks;  // disabled for every task if a lock cannot be taken
   std::atomic<int64_t> dead_bytes;             // backing bytes of backing == 0 entries with ports == 0
   std::atomic<int64_t> dead_bytes_collect_at;  // collect when `dead_bytes` reaches this
   int64_t collect_started_ns;
@@ -317,6 +319,18 @@ EntrySnapshot snapshot_entry_locked(int i) {
   return {e.used, e.immutable, e.backing, e.base, e.size};
 }
 
+// A Linux file mapping holds its open file description (and therefore its
+// flock) across close, VMA splits, CoW faults and fork. Take a shared lock
+// before mapping each private backing. These files are internal to ikernel.
+// Also called on remote faults, so never wait or take another userspace lock.
+// A failed acquisition switches the entire boot back to scanning process maps.
+void track_mapping_fd(int fd) {
+  if (fd >= 0 && g && g->mapping_locks.load(std::memory_order_acquire) &&
+      syscall(SYS_flock, fd, LOCK_SH | LOCK_NB) != 0) {
+    g->mapping_locks.store(false, std::memory_order_release);
+  }
+}
+
 // An fd for entry i in this process.
 int fd_for(int i, bool rdonly = false) {
   EntrySnapshot e{};
@@ -329,6 +343,7 @@ int fd_for(int i, bool rdonly = false) {
   char p[path::kMax + 64];
   file_of(file_id, p, sizeof p);
   int fd = open(p, (rdonly ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+  track_mapping_fd(fd);
   if (fd < 0) logf("ikernel: memory entry %d: open %s: %s", file_id, p, strerror(errno));
   return fd;
 }
@@ -498,6 +513,25 @@ void finish_collect_locked(uint64_t claim_token, bool complete, const bool* exam
   *used_out = used;
 }
 
+// Probe through a separate description, outside the table lock. Contention
+// rules out freeing a candidate. As with a maps scan, new handoffs invalidate
+// the candidate generation, checked under the table lock before unlinking.
+bool probe_mapping_locks(bool (&cand)[kEntries]) {
+  if (!g->mapping_locks.load(std::memory_order_acquire)) return false;
+  for (int i = 1; i < kEntries; ++i) {
+    if (!cand[i]) continue;
+    char p[path::kMax + 64];
+    file_of(i, p, sizeof p);
+    int fd = open(p, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return false;
+    const int err = flock(fd, LOCK_EX | LOCK_NB) ? errno : 0;
+    close(fd);
+    if (err == EWOULDBLOCK) cand[i] = false;
+    else if (err) return false;
+  }
+  return g->mapping_locks.load(std::memory_order_acquire);
+}
+
 bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining) {
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
@@ -554,7 +588,8 @@ void collect_unlocked(uint64_t claim_token = 0) {
   }
   // Once every candidate has a mapping, no further scan can change what
   // this pass can unlink.
-  const bool complete = scan_mapped_entries(cand, remaining);
+  const bool probed = probe_mapping_locks(cand);
+  const bool complete = probed || scan_mapped_entries(cand, remaining);
   {
     shm::Hold h(g->lock);
     if (complete) {
@@ -567,7 +602,8 @@ void collect_unlocked(uint64_t claim_token = 0) {
     }
     finish_collect_locked(claim_token, complete, examined, cand_gen, &used);
   }
-  ILOG(kVm, "memory entries: %d freed, %d in use%s", freed, used, complete ? "" : " (a process could not be read)");
+  ILOG(kVm, "memory entries: %d freed, %d in use%s", freed, used,
+       probed ? " (mapping locks)" : complete ? "" : " (a process could not be read)");
 }
 
 uint64_t claim_threshold_collect() {
@@ -694,6 +730,7 @@ bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offse
   file_of(eid, p, sizeof p);
   int fd = open(p, use_private ? (O_RDONLY | O_CLOEXEC) : (O_RDWR | O_CLOEXEC));
   if (fd < 0 && !use_private) fd = open(p, O_RDONLY | O_CLOEXEC);
+  track_mapping_fd(fd);
   if (fd < 0) return false;
   void* r = mmap(reinterpret_cast<void*>(addr), len, prot,
                  (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd,
@@ -799,6 +836,7 @@ int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger
     errno = err;
     return -1;
   }
+  track_mapping_fd(fd);
   *index = idx;
   return fd;
 }
@@ -1420,7 +1458,10 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
 
 }  // namespace
 
-void init() { ensure_table(); }
+void init(bool mapping_locks) {
+  ensure_table();
+  g->mapping_locks.store(mapping_locks, std::memory_order_release);
+}
 
 namespace {
 
@@ -2748,6 +2789,21 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
     int fd = open(mi.path, (dst_prot & PROT_WRITE) && mi.shared && !copy ? O_RDWR | O_CLOEXEC
                                                                        : O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
+      // The configured shm directory may contain ".." while /proc/maps
+      // gives its canonical spelling. Only lock our own backing files.
+      const char* leaf = strrchr(mi.path, '/');
+      if (g && g->mapping_locks.load(std::memory_order_acquire) &&
+          leaf && !strncmp(leaf, "/mem-", 5)) {
+        char name[path::kMax + 64];
+        const int n = snprintf(name, sizeof name, "%s%s", path::shm_dir(), leaf);
+        struct stat want{}, got{};
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof name || fstat(fd, &got) || stat(name, &want)) {
+          if (strstr(mi.path, "/.ikernel-shm/mem-"))
+            g->mapping_locks.store(false, std::memory_order_release);
+        } else if (want.st_dev == got.st_dev && want.st_ino == got.st_ino) {
+          track_mapping_fd(fd);
+        }
+      }
       int mf = (mi.shared && !copy ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED;
       int prot = dst_prot;
       const bool need_write_copy = !mi.shared && (mi.prot & PROT_WRITE);

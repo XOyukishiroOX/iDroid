@@ -1925,15 +1925,10 @@ int main() {
     const long hpage_raw = sysconf(_SC_PAGESIZE);
     const uint64_t host_page = hpage_raw > 0 ? static_cast<uint64_t>(hpage_raw) : 4096ull;
     if (host_page < vm::kPage) {
-      char path[] = "/data/local/tmp/idroid-memobj-tail.XXXXXX";
+      char path[sizeof root + sizeof "/tail.XXXXXX"];
+      snprintf(path, sizeof path, "%s/tail.XXXXXX", root);
       int fd = mkstemp(path);
-      if (fd < 0) {
-        char fallback[] = "/tmp/idroid-memobj-tail.XXXXXX";
-        fd = mkstemp(fallback);
-        if (fd >= 0) unlink(fallback);
-      } else {
-        unlink(path);
-      }
+      if (fd >= 0) unlink(path);
       check(fd >= 0, "region tail: created temporary 8 KiB file");
       if (fd >= 0) {
         uint8_t zeros[8192] = {};

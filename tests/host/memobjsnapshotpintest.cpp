@@ -2,6 +2,7 @@
 
 // Reuse the host test's IPC/VM stubs, then exercise the real lookup's lifetime
 // contract while another thread removes its last mapping and collects entries.
+#include <sys/wait.h>
 #define main existing_memobjtest_main
 #include "memobjtest.cpp"
 #undef main
@@ -16,9 +17,9 @@ int main() {
   char root[256];
   snprintf(root, sizeof root, "%s/memobj-pin.XXXXXX", base);
   if (!mkdtemp(root)) fatal("make snapshot pin directory");
-  snprintf(path::g_shm_dir, sizeof path::g_shm_dir, "%s/shm", root);
+  snprintf(path::g_shm_dir, sizeof path::g_shm_dir, "%s/.ikernel-shm", root);
   shm::init();
-  memobj::init();
+  memobj::init(/*mapping_locks=*/true);
   constexpr uint64_t src = 0x402000000ull, dst = 0x402100000ull, len = 128 * 1024;
   for (bool split : {false, true}) {
     if (mmap(reinterpret_cast<void*>(src), len, PROT_READ | PROT_WRITE,
@@ -80,6 +81,79 @@ int main() {
                           : "single lookup releases its pin at scope exit");
     memobj::port_gone(replacement);
     memobj::collect_unlocked();
+  }
+  // The child's inherited private mapping survives the original descriptor,
+  // port, and parent mapping. The fixture's host_pids only knows the parent,
+  // so a maps scan alone would release this file too early.
+  {
+    uint64_t id = 0, mapped = dst;
+    const uint32_t port = make_4page_entry(0x46, &id);
+    if (memobj::map_entry(id, &mapped, 4 * vm::kPage, 0, 0, 0, true, PROT_READ))
+      fatal("map for inherited lock");
+    ipc::port_deallocate(port);
+    int wait_for_parent[2];
+    if (pipe(wait_for_parent)) fatal("make child gate");
+    const pid_t child = fork();
+    if (child < 0) fatal("fork snapshot reader");
+    if (!child) {
+      close(wait_for_parent[1]);
+      char ch;
+      const bool ok = read(wait_for_parent[0], &ch, 1) == 1 &&
+                      *reinterpret_cast<const uint8_t*>(mapped) == 0x46;
+      _exit(ok ? 0 : 1);
+    }
+    close(wait_for_parent[0]);
+    vm::release(mapped, 4 * vm::kPage);
+    memobj::collect_unlocked();
+    check(memobj::g->mapping_locks.load() && memobj::g->entries[id].used,
+          "snapshot held by inherited mapping after parent unmaps");
+    if (write(wait_for_parent[1], "x", 1) != 1) fatal("wake snapshot reader");
+    close(wait_for_parent[1]);
+    int status = -1;
+    check(waitpid(child, &status, 0) == child && status == 0, "child reads original snapshot");
+    memobj::collect_unlocked();
+    check(!memobj::g->entries[id].used, "snapshot reclaimable after last reader exits");
+  }
+  {
+    // The default shm path contains a parent component, but /proc/maps
+    // reports its canonical spelling when remap reopens the backing.
+    snprintf(path::g_shm_dir, sizeof path::g_shm_dir, "%s/.ikernel-shm/../.ikernel-shm", root);
+    uint64_t id = 0, mapped = dst, alias = dst + len;
+    const uint32_t port = make_4page_entry(0x48, &id);
+    int cur = 0, max = 0;
+    const uint64_t bytes = 4 * vm::kPage;
+    if (memobj::map_entry(id, &mapped, bytes, 0, 0, 0, true, PROT_READ) ||
+        memobj::remap(&alias, bytes, 0, 0, mapped, true, &cur, &max))
+      fatal("map and remap a private snapshot");
+    ipc::port_deallocate(port);
+    vm::release(mapped, bytes);
+    memobj::collect_unlocked();
+    check(memobj::g->entries[id].used && maps_snapshot(alias, id, 0),
+          "reopened snapshot keeps the last remap alive");
+    vm::release(alias, bytes);
+    memobj::collect_unlocked();
+    check(!memobj::g->entries[id].used, "snapshot reclaimed when remap disappears");
+    snprintf(path::g_shm_dir, sizeof path::g_shm_dir, "%s/.ikernel-shm", root);
+  }
+  {
+    // Contend with an exclusive probe during a mapping. The caller can
+    // continue, but all tasks must subsequently use maps to collect.
+    uint64_t id = 0, mapped = dst;
+    const uint32_t port = make_4page_entry(0x59, &id);
+    char file[path::kMax + 64];
+    memobj::file_of(id, file, sizeof file);
+    int block = open(file, O_RDWR | O_CLOEXEC);
+    if (block < 0 || flock(block, LOCK_EX | LOCK_NB)) fatal("block lock acquisition");
+    if (memobj::map_entry(id, &mapped, 4 * vm::kPage, 0, 0, 0, true, PROT_READ))
+      fatal("map without lock");
+    close(block);
+    ipc::port_deallocate(port);
+    memobj::collect_unlocked();
+    check(!memobj::g->mapping_locks.load() && memobj::g->entries[id].used &&
+          maps_snapshot(mapped, id, 0), "failed lock restores full process scan");
+    vm::release(mapped, 4 * vm::kPage);
+    memobj::collect_unlocked();
+    check(!memobj::g->entries[id].used, "scan releases unlocked snapshot after unmap");
   }
   cleanup_dir(path::g_shm_dir);
   if (rmdir(root)) fatal("remove snapshot pin directory");
