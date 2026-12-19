@@ -161,17 +161,6 @@ const char* shm_dir() { return g_shm; }
 const char* cwd() { return t_cwd.empty() ? g_cwd : t_cwd.c_str(); }
 const char* process_cwd() { return g_cwd; }
 
-int chdir(const char* guest, bool thread) {
-  char host[kMax], resolved[kMax];
-  if (int e = resolve(guest, true, host, resolved)) return e;
-  struct stat st;
-  if (stat(host, &st) != 0) return darwin::err(errno);
-  if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
-  if (thread) t_cwd = resolved;
-  else strcpy(g_cwd, resolved);
-  return 0;
-}
-
 void thread_cwd_clear() { t_cwd.clear(); }
 
 void fork_child() {
@@ -248,7 +237,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
       uint8_t ckind = 0;
       size_t clen = 0;
       if (sys_cache_lookup(out, olen, ch, &ckind, link, &clen)) {
-        if (ckind == 1 && !last) continue;
+        if (ckind == 1 && (!last || !st_out)) continue;
         if (ckind == 2) {
           ln = static_cast<ssize_t>(clen);
           goto follow_link;
@@ -259,7 +248,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     struct stat st;
     if (lstat(tmp, &st) != 0) continue;
     if (!S_ISLNK(st.st_mode)) {
-      if (cacheable && !last && S_ISDIR(st.st_mode)) sys_cache_insert(out, olen, ch, 1, nullptr, 0);
+      if (cacheable && S_ISDIR(st.st_mode)) sys_cache_insert(out, olen, ch, 1, nullptr, 0);
       if (last && follow_last && st_out && have_st) {
         *st_out = st;
         *have_st = true;
@@ -313,6 +302,52 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   if (!to_host(out, host_out)) return darwin::ENAMETOOLONG_;
   ILOG(kPath, "path %s -> %s", guest, host_out);
   return 0;
+}
+
+int fd_guest_path(int fd, char* out, char* sealed_host) {
+  char proc[64], host[kMax];
+  format_proc_self_fd(proc, sizeof proc, fd);
+  ssize_t n = readlink(proc, host, sizeof host);
+  if (n <= 0) return darwin::EBADF_;
+  if (n == sizeof host) return darwin::ENAMETOOLONG_;
+  host[n] = 0;
+  const bool rooted = strip_root(host, out);
+  if (!rooted) strcpy(out, host);
+  if (sealed_host) {
+    // The kernel's path to an open directory is already canonical. Keep
+    // mutable paths, virtual devices and unlinked directories on the walk.
+    if (rooted && darwin::is_macos_sealed_guest_path(out) &&
+        is_cacheable_system_prefix(out, strlen(out)) && !std::string_view(host).ends_with(" (deleted)"))
+      memcpy(sealed_host, host, n + 1);
+    else
+      sealed_host[0] = 0;
+  }
+  return 0;
+}
+
+static int set_cwd(const char* resolved, const struct stat& st, bool thread) {
+  if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
+  if (thread) t_cwd = resolved;
+  else strcpy(g_cwd, resolved);
+  return 0;
+}
+
+int chdir_fd(int fd, bool thread) {
+  char guest[kMax], sealed[kMax];
+  if (int e = fd_guest_path(fd, guest, sealed)) return e;
+  if (!sealed[0]) return chdir(guest, thread);
+  struct stat st;
+  if (fstat(fd, &st) != 0) return darwin::err(errno);
+  return set_cwd(guest, st, thread);
+}
+
+int chdir(const char* guest, bool thread) {
+  char host[kMax], resolved[kMax];
+  struct stat st;
+  bool have_st;
+  if (int e = resolve_impl(guest, true, host, resolved, nullptr, false, &st, &have_st)) return e;
+  if (!have_st && stat(host, &st) != 0) return darwin::err(errno);
+  return set_cwd(resolved, st, thread);
 }
 
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,

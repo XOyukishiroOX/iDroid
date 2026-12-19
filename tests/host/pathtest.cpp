@@ -267,6 +267,35 @@ int main() {
     } else {
       printf("ok resolve_stat metadata reuse\n");
     }
+    // fchdir may use the host's canonical directory only inside the sealed
+    // tree. Neither a file nor an invalid fd may change the caller's cwd.
+    for (const char* dir : {"/usr/lib", "/usr/local", "/System/Library/Caches", "/System/Volumes/Data"}) {
+      const std::string old = path::process_cwd();
+      at(dir, p);
+      int fd = open(p, O_RDONLY | O_DIRECTORY);
+      char guest[path::kMax], sealed[path::kMax];
+      const bool immutable = !strcmp(dir, "/usr/lib");
+      if (fd < 0 || path::fd_guest_path(fd, guest, sealed) || strcmp(guest, dir) ||
+          strcmp(sealed, immutable ? p : "") || path::chdir_fd(fd, true) ||
+          strcmp(path::cwd(), dir) || old != path::process_cwd()) {
+        fprintf(stderr, "FAIL fchdir for %s\n", dir);
+        ++failures;
+      }
+      if (fd >= 0) close(fd);
+      path::thread_cwd_clear();
+    }
+    {
+      const std::string old = path::cwd();
+      at("/usr/lib/a", p);
+      int fd = open(p, O_RDONLY);
+      if (fd < 0 || path::chdir_fd(fd) != darwin::ENOTDIR_ || path::chdir_fd(-1) != darwin::EBADF_ ||
+          old != path::cwd()) {
+        fprintf(stderr, "FAIL fchdir invalid or non-directory fd\n");
+        ++failures;
+      }
+      if (fd >= 0) close(fd);
+    }
+
     // Excluded writable subtree (/usr/local) must reflect symlink replacement even when ssv=true.
     at("/usr/local/a", want);
     expect("/usr/local/link", 0, want);
