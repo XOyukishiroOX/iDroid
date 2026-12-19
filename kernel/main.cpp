@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <dirent.h>
 #include <signal.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -27,6 +26,7 @@
 #include "fileport.h"
 #include "sensors.h"
 #include "gpu.h"
+#include "home_cores.h"
 #include "hostlink.h"
 #include "identity.h"
 #include "isa_compat.h"
@@ -38,10 +38,12 @@
 #include "path.h"
 #include "signals.h"
 #include "threads.h"
+#include "tcp_endpoints.h"
 #include "ipc.h"
 #include "iokit.h"
 #include "sandbox.h"
 #include "shm.h"
+#include "sysv_sem.h"
 #include "proc.h"
 #include "iokit.h"
 #include "iosurface.h"
@@ -59,7 +61,7 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--bluetooth-socket PATH] [--casefold-volume PATH] "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
@@ -111,7 +113,7 @@ int main(int argc, char** argv) {
   const char* wifi_socket = nullptr;
   int first_pid = -1;
   bool sileo_enabled = false;
-  bool island_fill = false;
+  bool home_placement = false;
   const char* envs[64];
   int nenv = 0;
   envs[nenv++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
@@ -153,8 +155,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--phone-display") && i + 1 < argc) display = argv[++i];
     else if (!strcmp(argv[i], "--dynamic-island") && i + 1 < argc) {
       const char* how = argv[++i];
-      if (!strcmp(how, "always")) island_fill = true;
-      else if (strcmp(how, "activities")) usage();
+      if (strcmp(how, "always") && strcmp(how, "activities")) usage();
       iokit::g_dynamic_island = true;
     }
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
@@ -217,6 +218,7 @@ int main(int argc, char** argv) {
       }
     }
     else if (!strcmp(argv[i], "--glass-lead") && i + 1 < argc) iokit::g_glass_lead_us = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--home-cores")) home_placement = true;
     else if (!strcmp(argv[i], "--adaptive-phase")) iokit::g_adaptive_phase = true;
     else if (!strcmp(argv[i], "--no-frame-pace")) iokit::g_frame_pace = false;
     else if (!strcmp(argv[i], "--gpu-record") && i + 1 < argc) gpu_record = argv[++i];
@@ -331,28 +333,6 @@ int main(int argc, char** argv) {
         }
       }
     }
-    // An idle Dynamic Island is a CAGainMapLayer, whose black comes from the display's gain map,
-    // which iDroid's framebuffer does not carry: the pill is not there until a Live Activity
-    // fills it. SpringBoard's default SBAlwaysRenderSystemApertureFillOnGPU draws its fill into
-    // the frame (found by #1412). --dynamic-island always sets it as a managed preference, a
-    // file of its own that SpringBoard's preferences are left alone by, and removed otherwise.
-    const std::string managed = std::string(root) + "/Library/Managed Preferences";
-    const std::string fill = managed + "/mobile/com.apple.springboard.plist";
-    if (island_fill) {
-      mkdir(managed.c_str(), 0755);
-      mkdir((managed + "/mobile").c_str(), 0755);
-      if (FILE* f = fopen(fill.c_str(), "w")) {
-        fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-              "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
-              "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-              "<plist version=\"1.0\"><dict>"
-              "<key>SBAlwaysRenderSystemApertureFillOnGPU</key><true/>"
-              "</dict></plist>\n", f);
-        fclose(f);
-      }
-    } else {
-      unlink(fill.c_str());
-    }
   }
   {
     // A boot starts with no POSIX shared memory objects.
@@ -369,6 +349,8 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+  if (home_placement && cpu_topo::info().heterogeneous && cpu_topo::info().p_cpus >= 2)
+    home_cores::until = shm::make<std::atomic<uint32_t>>();
   sandbox::init();
   if (bluetooth::socket_path) bluetooth::audio::init();
   trap::init_status_lock();  // serialize file status flag updates across guest processes
@@ -396,8 +378,10 @@ int main(int argc, char** argv) {
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
   ipc::init(first_pid);
   proc::init_first(first_pid);
+  sysv_sem::init();
   proc::load_tweak_daemons();
   fileport::init();
+  if (darwin::g_macos_ssv) tcp_endpoints::init();
   memobj::init();
   iosurface::init();
   iokit::init_input();
