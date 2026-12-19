@@ -374,6 +374,8 @@ struct Client {
   uint32_t context = 0;
   uint32_t first_unit = 0, units = 0;  // its run of the GPU's addresses (RgfxContextSlots.hpp)
   std::map<uint64_t, uint64_t> blocks;  // region offset -> bytes
+  // Under blocks_lock_. A guest can retry a failed allocation thousands of times a second.
+  uint64_t block_misses = 0, last_miss_log_ns = 0;
   std::vector<Queue> queues;
   uint64_t creating_queue = 0;
   uint64_t wakes = 0;
@@ -1879,7 +1881,22 @@ class Host {
               }
             }
             if (reclaiming_ == 0) {
-              say("context %u: no room for a block of %llu bytes", c.context, (unsigned long long)bytes);
+              // Preserve the first failure and count retries. Never write the log while other
+              // clients are waiting for this allocator (including the thread returning memory).
+              const uint64_t misses = ++c.block_misses;
+              const uint64_t now = record_now_ns();
+              if (misses == 1 || now - c.last_miss_log_ns >= 1000000000ull) {
+                c.last_miss_log_ns = now;
+                uint64_t left = 0, largest = 0;
+                for (const auto& range : free_) {
+                  left += range.second;
+                  largest = std::max(largest, range.second);
+                }
+                blocks.unlock();
+                say("context %u: no room for a block of %llu bytes (%llu misses, %llu KiB free, largest %llu KiB)",
+                    c.context, (unsigned long long)bytes, (unsigned long long)misses,
+                    (unsigned long long)(left >> 10), (unsigned long long)(largest >> 10));
+              }
               return kIOReturnNoMemory;
             }
             blocks_changed_.wait_for(blocks, std::chrono::milliseconds(200));
