@@ -3413,12 +3413,18 @@ bool take_child_exited() {
 }
 
 namespace {
+struct WaitReport {
+  uint64_t address;
+  bool autoreap;
+  bool terminal = false;
+};
+
 // wait4 and SIGCHLD autoreap share selection and ownership. A wildcard host
 // wait could consume a failed spawn's status before its caller sees the error.
 // Keep the lock across each nonblocking wait so a recycled PID cannot match.
 // ru, when given, gets the reaped child's resource usage (wait4's rusage).
 trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
-                     struct rusage* ru = nullptr, DarwinSigInfo* report = nullptr,
+                     struct rusage* ru = nullptr, WaitReport* report = nullptr,
                      int events = WEXITED, int32_t group = -1) {
   // A silent host death (e.g. SIGTERM) can leave both the observer and
   // a wildcard waiter asleep. Keep active waits shorter than the idle scan.
@@ -3446,6 +3452,10 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
           live = true;
           continue;
         }
+        if (report && !events) {
+          live = true;  // WNOHANG alone still checks for a matching child.
+          continue;
+        }
         if (report || (g_self != 0 && !p.exited)) {
           // Save the final status before a consuming syscall. Even if the
           // caller dies immediately after waitpid, pid 1 can distinguish a
@@ -3467,16 +3477,27 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
             continue;
           }
           if (report) {
-            report->pid = p.pid;
-            report->uid = p.cred.ruid;
-            report->signo = 20;  // SIGCHLD
-            report->code = info.si_code;
-            report->status = info.si_code == CLD_EXITED ? info.si_status : linux_signal_to_darwin(info.si_status);
-            if (info.si_code == CLD_EXITED && p.exit_reported && WIFSIGNALED(p.status)) {
-              report->code = CLD_KILLED;
-              report->status = WTERMSIG(p.status);
+            report->terminal = info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED;
+            if (!report->terminal || !report->autoreap) {
+              DarwinSigInfo result{};
+              result.pid = p.pid;
+              result.uid = p.cred.ruid;
+              result.signo = 20;  // SIGCHLD
+              result.code = info.si_code;
+              result.status = info.si_code == CLD_EXITED ? info.si_status : linux_signal_to_darwin(info.si_status);
+              if (info.si_code == CLD_EXITED && p.exit_reported) {
+                if (WIFSIGNALED(p.status)) {
+                  result.code = CLD_KILLED;
+                  result.status = WTERMSIG(p.status);
+                } else {
+                  // on_exit keeps the guest bits that Linux waitid truncates.
+                  result.status = (static_cast<uint32_t>(p.status) >> 8) & 0xffff;
+                }
+              }
+              // A failed copyout must leave the notification waitable.
+              if (!trap::copy_out(report->address, &result, sizeof result)) return trap::Sys::fail(d::EFAULT_);
+              if (options & WNOWAIT) return trap::Sys::ok(p.pid);
             }
-            if (options & WNOWAIT) return trap::Sys::ok(p.pid);
             // Consume a stop/continue with the same event filter. A wait4
             // here could reap an intervening exit even without WEXITED.
             if (info.si_code == CLD_STOPPED || info.si_code == CLD_TRAPPED || info.si_code == CLD_CONTINUED) {
@@ -3490,8 +3511,6 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
                 live = true;
                 continue;
               }
-              report->code = change.si_code;
-              report->status = linux_signal_to_darwin(change.si_status);
               return trap::Sys::ok(p.pid);
             }
           }
@@ -3618,27 +3637,28 @@ trap::Sys wait_id(trap::Ctx& c, const uint64_t* a) {
   const int type = a[0], id = a[1], flags = a[3];
   constexpr int kAll = 0, kPid = 1, kPgid = 2;
   if (type < kAll || type > kPgid || (type == kPid && id <= 0) || (type == kPgid && id < 0) ||
-      (flags & ~0x3d) || !(flags & 0x1c))
+      (flags & ~0x3d) || !flags)
     return trap::Sys::fail(d::EINVAL_);
   // wait4 uses -1 for any child. Keep an explicit group of 1 distinct.
-  const int selector = type == kPid ? id : type == kPgid && !id ? 0 : -1;
-  const int group = type == kPgid && id ? id : -1;
+  const int selector = type == kPid ? id : -1;
+  const int group = type == kPgid ? id : -1;
   int events = 0, options = flags & 1 ? WNOHANG : 0;
   if (flags & 4) events |= WEXITED;
   if (flags & 8) { events |= WSTOPPED; options |= WUNTRACED; }
   if (flags & 16) events |= WCONTINUED;
   if (flags & 32) options |= WNOWAIT;
-  if (guest_sigchld_autoreap()) reap_auto_reaped_children();
-  int st = 0;
-  struct rusage ru{};
-  DarwinSigInfo info{};
-  auto result = wait_child(selector, options, st, c.th, &ru, &info, events, group);
-  if (result.err) return result;
-  if (!result.v0) info = {};
-  if (result.v0 && !(options & WNOWAIT) &&
-      (info.code == CLD_EXITED || info.code == CLD_KILLED || info.code == CLD_DUMPED))
-    add_children_usage(ru);
-  return trap::copy_out(a[2], &info, sizeof info) ? trap::Sys::ok() : trap::Sys::fail(d::EFAULT_);
+  const bool autoreap = guest_sigchld_autoreap();
+  if (autoreap) reap_auto_reaped_children();
+  for (;;) {
+    int st = 0;
+    struct rusage ru{};
+    WaitReport report{a[2], autoreap};
+    auto result = wait_child(selector, options, st, c.th, &ru, &report, events, group);
+    if (result.err || !result.v0) return result;
+    if (autoreap && report.terminal) continue;
+    if (report.terminal && !(options & WNOWAIT)) add_children_usage(ru);
+    return trap::Sys::ok();
+  }
 }
 
 // wait4(pid, status*, options, rusage*)

@@ -24,8 +24,11 @@ int main(void) {
   CHECK(p > 0);
   close(gate[0]);
   CHECK(waitid(P_PGID, 1, &info, observe | WNOHANG) < 0 && errno == ECHILD);
-  CHECK(waitid(P_PGID, 0, &info, observe | WNOHANG) == 0 && !info.si_pid);
-  CHECK(waitid(P_PID, p, &info, WNOHANG) < 0 && errno == EINVAL);
+  CHECK(waitid(P_PGID, 0, &info, observe | WNOHANG) < 0 && errno == ECHILD);
+  CHECK(waitid(P_PID, p, &info, 0) < 0 && errno == EINVAL);
+  info.si_pid = 123;
+  CHECK(waitid(P_PID, p, &info, WNOHANG) == 0 && info.si_pid == 123);
+  info.si_pid = 0;
   CHECK(waitid(P_PID, p, &info, observe | WNOHANG) == 0 && !info.si_pid);
   close(gate[1]);
   CHECK(waitid(P_PID, p, &info, observe) == 0 && info.si_pid == p && info.si_status == 39 &&
@@ -36,9 +39,10 @@ int main(void) {
   CHECK(waitid(P_PID, p, &info, WEXITED | WNOHANG) < 0 && errno == ECHILD);
 
   p = fork();
-  if (!p) _exit(41);
+  if (!p) _exit(0x1234);
   CHECK(p > 0);
-  CHECK(waitid(P_PID, p, &info, WEXITED) == 0 && info.si_pid == p && info.si_status == 41);
+  CHECK(waitid(P_PID, p, (siginfo_t*)1, WEXITED) < 0 && errno == EFAULT);
+  CHECK(waitid(P_PID, p, &info, WEXITED) == 0 && info.si_pid == p && info.si_status == 0x1234);
   CHECK(waitpid(p, &status, WNOHANG) < 0 && errno == ECHILD);
   printf("OK checks=%d\n", checks);
   return 0;
