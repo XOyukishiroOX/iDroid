@@ -1401,6 +1401,8 @@ static uint32_t g_proc_type = 0;
 
 bool spawned_as_app() { return g_proc_type == 0x100 || g_proc_type == 0x200; }
 
+bool ending() { return g_ending.load(std::memory_order_acquire) != 0; }
+
 void stay_if_ending() {
   const int by = g_ending.load(std::memory_order_acquire);
   if (by == 0 || by == gettid()) return;

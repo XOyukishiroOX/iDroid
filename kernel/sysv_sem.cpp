@@ -132,6 +132,7 @@ void release(int32_t pid) {
 Sys get(int32_t key, int count, int flags) {
   const auto cred = proc::cred();
   shm::Hold h(table->lock);
+  if (proc::ending()) return Sys::fail(d::EINTR_);
   SemSet* empty = nullptr;
   for (auto& s : table->sets) {
     if (!s.info.count) {
@@ -166,6 +167,7 @@ Sys control(int id, int index, int command, uint64_t arg) {
   const auto cred = proc::cred();
   const int32_t pid = proc::self_pid();
   shm::Hold h(table->lock);
+  if (proc::ending()) return Sys::fail(d::EINTR_);
   auto* s = lookup(id);
   if (!s) return Sys::fail(d::EINVAL_);
   auto& i = s->info;
@@ -236,6 +238,10 @@ Sys operate(int id, uint64_t addr, int count) {
     uint32_t seq;
     {
       shm::Hold h(table->lock);
+      // A survivor can release our undo and waiter records after exit_ready
+      // but before quiescence. Check under the same lock, before touching a
+      // possibly reused waiter slot or consuming the restored value.
+      if (proc::ending()) return Sys::fail(d::EINTR_);
       s = lookup(id);
       if (waiter) *waiter = {};
       if (!s) return Sys::fail(waiter ? kRemoved : d::EINVAL_);
