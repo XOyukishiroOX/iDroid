@@ -2914,9 +2914,43 @@ void swap_end(Swap swap) {
 extern std::mutex g_hid_lock;  // (input, below)
 }  // namespace
 
-uint64_t g_cursor_hash = 0;
-uint32_t g_cursor_hash_w = 0;
-uint32_t g_cursor_hash_h = 0;
+// Most cursor swaps change only the position. Compare the visible rows in
+// their native layout: an IOSurface can be reused and redrawn in place, and
+// a different surface can contain the very same cursor.
+struct CursorImage {
+  std::mutex lock;
+  std::vector<uint8_t> pixels;
+  uint32_t width = 0, height = 0;
+  bool bgra = false;
+
+  void update(const uint8_t* src, size_t stride, uint32_t w, uint32_t h, bool is_bgra) {
+    const size_t row = size_t{w} * 4;
+    const size_t bytes = row * h;
+    std::lock_guard<std::mutex> hold(lock);
+    if (w == width && h == height && is_bgra == bgra) {
+      if (stride == row) {
+        if (!memcmp(pixels.data(), src, bytes)) return;
+      } else {
+        uint32_t y = 0;
+        while (y < h && !memcmp(pixels.data() + y * row, src + y * stride, row)) ++y;
+        if (y == h) return;
+      }
+    }
+    width = w;
+    height = h;
+    bgra = is_bgra;
+    pixels.resize(bytes);
+    for (uint32_t y = 0; y < h; ++y) memcpy(pixels.data() + y * row, src + y * stride, row);
+    if (!bgra) {
+      hostlink::cursor_image(w, h, pixels.data());
+      return;
+    }
+    auto rgba = pixels;
+    for (size_t i = 0; i < bytes; i += 4) std::swap(rgba[i], rgba[i + 2]);
+    hostlink::cursor_image(w, h, rgba.data());
+  }
+};
+CursorImage g_cursor_image;
 
 void update_cursor_layer(const std::string& inband, uint32_t sid) {
   const uint32_t panel_w = static_cast<uint32_t>(kPanelWidth);
@@ -2934,44 +2968,15 @@ void update_cursor_layer(const std::string& inband, uint32_t sid) {
   if (!iosurface::hold(sid, &lay, &base)) return;
   const uint32_t w = static_cast<uint32_t>(lay.width);
   const uint32_t h = static_cast<uint32_t>(lay.height);
-  const size_t min_bytes =
-      lay.offset + (h ? (static_cast<size_t>(h - 1) * lay.bytes_per_row + static_cast<size_t>(w) * 4) : 0);
-  if (base && w > 0 && h > 0 && w <= 1024 && h <= 1024 &&
-      lay.bytes_per_row >= static_cast<uint64_t>(w) * 4 && lay.alloc_size >= min_bytes) {
+  const size_t row = size_t{w} * 4;
+  uint64_t tail = 0;
+  if (base && w && h && lay.width <= 1024 && lay.height <= 1024 && lay.bytes_per_row >= row &&
+      !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail) &&
+      lay.offset <= lay.alloc_size && tail <= lay.alloc_size - lay.offset &&
+      row <= lay.alloc_size - lay.offset - tail) {
     iosurface::cpu_reads(sid);
     const uint8_t* pixels = static_cast<const uint8_t*>(base) + lay.offset;
-    uint64_t hash = 14695981039346656037ULL;
-    for (uint32_t y = 0; y < h; ++y) {
-      const uint8_t* row = pixels + static_cast<size_t>(y) * lay.bytes_per_row;
-      for (uint32_t x = 0; x < w; ++x) {
-        uint32_t px;
-        memcpy(&px, row + static_cast<size_t>(x) * 4, sizeof px);
-        hash ^= px;
-        hash *= 1099511628211ULL;
-      }
-    }
-    if (hash != g_cursor_hash || w != g_cursor_hash_w || h != g_cursor_hash_h) {
-      std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4);
-      const bool bgra = lay.pixel_format != 0x52474241u;
-      for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t* src = pixels + static_cast<size_t>(y) * lay.bytes_per_row;
-        uint8_t* out = rgba.data() + static_cast<size_t>(y) * w * 4;
-        for (uint32_t x = 0; x < w; ++x) {
-          if (bgra) {
-            out[x * 4 + 0] = src[x * 4 + 2];
-            out[x * 4 + 1] = src[x * 4 + 1];
-            out[x * 4 + 2] = src[x * 4 + 0];
-            out[x * 4 + 3] = src[x * 4 + 3];
-          } else {
-            memcpy(out + x * 4, src + x * 4, 4);
-          }
-        }
-      }
-      hostlink::cursor_image(w, h, rgba.data());
-      g_cursor_hash = hash;
-      g_cursor_hash_w = w;
-      g_cursor_hash_h = h;
-    }
+    g_cursor_image.update(pixels, lay.bytes_per_row, w, h, lay.pixel_format != 0x52474241u);
     hostlink::cursor_pos(dst[0], dst[1], static_cast<uint32_t>(dst[2]), static_cast<uint32_t>(dst[3]),
                          panel_w, panel_h, true);
   }
@@ -3002,9 +3007,7 @@ void reset_after_fork() {
   // (Left, not cleared: the references their layers hold are the parent's to give back.)
   new (&g_swaps) std::deque<Swap>();
   g_swaps_pid = 0;
-  g_cursor_hash = 0;
-  g_cursor_hash_w = 0;
-  g_cursor_hash_h = 0;
+  new (&g_cursor_image) CursorImage();
   // (Its surfaces are the parent's: the child makes its own, should it show swaps.)
   new (&g_composer) Composer();
   // Held, perhaps, by the parent's panel link and button threads, which are not here.

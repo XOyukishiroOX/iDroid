@@ -278,6 +278,8 @@ bool enabled() { return false; }
 }  // namespace wifi
 
 static uint8_t g_fake_cursor_bgra[128 * 128 * 4];
+static uint32_t g_fake_cursor_format = 0x42475241u;  // 'BGRA'
+static uint32_t g_fake_cursor_width = 128;
 static uint8_t g_fake_desktop_bgra[64 * 64 * 4];
 
 namespace iosurface {
@@ -288,14 +290,14 @@ bool hold(uint32_t id, Props* out, void** base) {
   if (!out || !base) return false;
   if (id == 9) {
     *out = Props{};
-    out->width = 128;
+    out->width = g_fake_cursor_width;
     out->height = 128;
     out->bytes_per_row = 128 * 4;
     out->bytes_per_element = 4;
     out->element_width = 1;
     out->element_height = 1;
     out->alloc_size = sizeof g_fake_cursor_bgra;
-    out->pixel_format = 0x42475241u;  // 'BGRA'
+    out->pixel_format = g_fake_cursor_format;
     *base = g_fake_cursor_bgra;
     return true;
   }
@@ -2201,8 +2203,24 @@ int main() {
   const int32_t c_dst2[4] = {120, 210, 128, 128};
   expect("SwapEnd cursor move with retained desktop ID", sendSwap(move_ids, c_dst2, 2), 0);
   expect("cursor move did not re-present desktop", g_changed_calls, 1);
-  expect("cursor_image hashed skip", g_cursor_rec.img_calls, 1);
+  expect("cursor move skipped unchanged image", g_cursor_rec.img_calls, 1);
   expect("cursor_pos updated x", g_cursor_rec.x, 120);
+
+  g_fake_cursor_bgra[sizeof g_fake_cursor_bgra - 1] ^= 1;
+  expect("cursor redrawn in place", sendSwap(move_ids, c_dst2, 2), 0);
+  expect("last pixel changed", g_cursor_rec.img_calls, 2);
+  g_fake_cursor_format = 0x52474241u;
+  expect("same bytes as RGBA", sendSwap(move_ids, c_dst2, 2), 0);
+  expect("cursor format changed", g_cursor_rec.img_calls, 3);
+  expect("RGBA first channel", g_cursor_rec.img_px0[0], 0x11);
+  g_fake_cursor_width = 126;
+  expect("cursor with padded rows", sendSwap(move_ids, c_dst2, 2), 0);
+  expect("cursor size changed", g_cursor_rec.img_calls, 4);
+  g_fake_cursor_bgra[127 * 4] ^= 1;
+  expect("cursor padding changed", sendSwap(move_ids, c_dst2, 2), 0);
+  expect("padding ignored", g_cursor_rec.img_calls, 4);
+  g_fake_cursor_width = 128;
+  g_fake_cursor_format = 0x42475241u;
 
   const uint32_t both_ids[5] = {4, 7, 9, 0, 0};
   expect("SwapEnd desktop and cursor", sendSwap(both_ids, c_dst1, 3), 0);
