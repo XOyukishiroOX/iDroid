@@ -151,10 +151,14 @@ void park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
 void sync_worker_port(ThreadHost* th, Worker* w);
 
+// A workqueue creator can return before the new thread enters the live table.
+std::atomic<int> g_starting_workers{0};
+
 void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
   delete static_cast<Start*>(arg);
   ThreadHost* th = thread_prepare();
+  if (s.worker) --g_starting_workers;
   guest_signals_set_mask(th, s.sigmask);
   th->pthread_made = !s.whole_state;
   // Reset any creator-inherited niceness (-4/-6/+6) before publishing the thread port so a
@@ -192,10 +196,12 @@ void* host_thread_main(void* arg) {
   // the live table has no room for cannot be found, so it could never be resumed: it starts at
   // once (as every thread did before), rather than wait for ever.
   const bool hold = s.suspended && thread_registered(th);
-  if (hold) __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  if (hold) __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
   if (s.ready) sem_post(s.ready);
-  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;)
+  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;) {
+    end_if_terminating();
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
+  }
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 
@@ -455,7 +461,9 @@ void start_worker(const Request& rq, WakeBatch* batch) {
     --g_fail_worker_create_count;
     create_err = EAGAIN;
   } else {
+    ++g_starting_workers;
     create_err = create_host_thread(&t, &attr, host_thread_main, s);
+    if (create_err) --g_starting_workers;
   }
   if (create_err != 0) {
     delete s;
@@ -531,8 +539,10 @@ void park_until_request(Worker* w) {
     w->next_idle = g_idle;
     g_idle = w;
   }
-  while (!w->wake.load(std::memory_order_acquire))
+  while (!w->wake.load(std::memory_order_acquire)) {
+    end_if_terminating();
     futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+  }
   t_constrained_worker = w->constrained;
 }
 
@@ -668,6 +678,7 @@ void reset_after_fork() {
   // The child's one thread may inherit elevated or background niceness: reset to base.
   qos_nice_reset_self();
   new (&g_wq_lock) Lock();
+  g_starting_workers.store(0);
   g_idle = nullptr;
   g_nworkers = 0;
   g_constrained = 0;
@@ -682,7 +693,12 @@ void reset_after_fork() {
 }
 
 void kill_others() {
-  ILOG(kMissing, "execve: other threads of the old image are not stopped");
+  for (int tries = 0; tries < 2000; ++tries) {
+    if (stop_exec_siblings() && !g_starting_workers.load() && stop_exec_siblings()) return;
+    usleep(2000);
+  }
+  // Past the point of no return: some threads may have already exited.
+  fatal("exec: threads of the old image did not exit");
 }
 
 void kevent_request(bool manager) {
@@ -798,7 +814,10 @@ trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
   if (gettid() == getpid()) {
     // The main thread (dispatch_main): a host leader that exits turns the process into
     // a zombie in /proc while its threads run on. Park it instead.
-    while (true) pause();
+    while (true) {
+      end_if_terminating();
+      pause();
+    }
   }
   if (t_worker && t_worker->constrained) {
     {

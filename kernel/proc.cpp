@@ -2585,6 +2585,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
   } else {
+    stay_if_ending();
+    threads::kill_others();
+    threads::reset_after_fork();
+    gpu::reset_after_fork();
     // Collapse any per-thread __pthread_chdir into the process cwd before PSFA_CHDIR runs.
     path::fork_child();
     set_cwd(path::process_cwd());
