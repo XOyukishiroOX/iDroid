@@ -29,6 +29,10 @@ void net_fd_closed(int) {}
 bool necp_has_route_watch() { return false; }
 void necp_route_tick() {}
 void necp_route_event() {}
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  memcpy(dst, reinterpret_cast<const void*>(src), n);
+  return true;
+}
 bool icmp_poll_err_is_readable(int) { return false; }
 }
 bool test_autoreap;
@@ -717,6 +721,12 @@ void initial_killed_watcher() {
   if (!initial) {
     shm::init(); p::init_first(100); ipc::init(100);
     const pid_t initial_host = getpid();
+    namespace sem = idroid::sysv_sem;
+    sem::init();
+    auto set = sem::get(0, 1, 0600);
+    int16_t ops[][3] = {{0, 1, 0}, {0, -1, 010000 /*SEM_UNDO*/}};
+    check(!set.err && !sem::operate(set.v0, reinterpret_cast<uint64_t>(ops), 2).err,
+          "initial process holds a semaphore with SEM_UNDO");
     Child survivor = reserve_child(false);
     Child watcher = reserve_child(false);
     int ready[2], seen[2];
@@ -757,6 +767,9 @@ void initial_killed_watcher() {
       byte(grand.go, true); close(grand.go);
       host_ended(grand);
       p::poll_children();  // its cleanup finds the initial process gone
+      int16_t take[3] = {0, -1, 04000 /*IPC_NOWAIT*/};
+      check(!sem::operate(set.v0, reinterpret_cast<uint64_t>(take), 1).err,
+            "survivor sees the killed initial process's undo adjustment");
       bool gone;
       {
         shm::Hold h(p::g->lock);

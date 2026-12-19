@@ -4,12 +4,19 @@
 #include <errno.h>
 #include <stdio.h>
 #include <signal.h>
+#include <pthread.h>
 #include <sys/ipc.h>
 #include <sys/sem.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { printf("FAIL line=%d errno=%d\n", __LINE__, errno); return 1; } ++checks; } while (0)
+
+static void* sibling(void* arg) {
+  struct sembuf take = {0, -1, 0};
+  semop(*(int*)arg, &take, 1);
+  return NULL;
+}
 
 int main(void) {
   int checks = 0;
@@ -54,6 +61,21 @@ int main(void) {
   for (int i = 0; i < 200 && !(waiting = semctl(s, 1, GETNCNT)); ++i) usleep(5000);
   CHECK(kill(p, SIGKILL) == 0 && waitpid(p, &status, 0) == p);
   CHECK(waiting == 1 && semctl(s, 1, GETNCNT) == 0 && semctl(s, 0, GETVAL) == 2);
+  // Exit with another thread blocked on the value that undo will restore.
+  p = fork();
+  CHECK(p >= 0);
+  if (!p) {
+    pthread_t t;
+    struct sembuf lock = {0, -2, SEM_UNDO};
+    if (semop(s, &lock, 1) || pthread_create(&t, NULL, sibling, &s)) _exit(6);
+    for (int i = 0; i < 200; ++i) {
+      if (semctl(s, 0, GETNCNT) == 1) _exit(0);
+      usleep(5000);
+    }
+    _exit(7);
+  }
+  CHECK(waitpid(p, &status, 0) == p && status == 0);
+  CHECK(semctl(s, 0, GETNCNT) == 0 && semctl(s, 0, GETVAL) == 2);
   unsigned short a[2] = {5, 4}, b[2] = {0};
   CHECK(semctl(s, 0, SETALL, a) == 0);
   CHECK(semctl(s, 0, GETPID) == getpid() && semctl(s, 1, GETPID) == getpid());
