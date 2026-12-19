@@ -3491,7 +3491,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
                   result.status = WTERMSIG(p.status);
                 } else {
                   // on_exit keeps the guest bits that Linux waitid truncates.
-                  result.status = (static_cast<uint32_t>(p.status) >> 8) & 0xffff;
+                  result.status = static_cast<uint32_t>(p.status) >> 8;
                 }
               }
               // A failed copyout must leave the notification waitable.

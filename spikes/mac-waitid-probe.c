@@ -39,10 +39,10 @@ int main(void) {
   CHECK(waitid(P_PID, p, &info, WEXITED | WNOHANG) < 0 && errno == ECHILD);
 
   p = fork();
-  if (!p) _exit(0x1234);
+  if (!p) _exit(0x123456);
   CHECK(p > 0);
   CHECK(waitid(P_PID, p, (siginfo_t*)1, WEXITED) < 0 && errno == EFAULT);
-  CHECK(waitid(P_PID, p, &info, WEXITED) == 0 && info.si_pid == p && info.si_status == 0x1234);
+  CHECK(waitid(P_PID, p, &info, WEXITED) == 0 && info.si_pid == p && info.si_status == 0x123456);
   CHECK(waitpid(p, &status, WNOHANG) < 0 && errno == ECHILD);
   printf("OK checks=%d\n", checks);
   return 0;
