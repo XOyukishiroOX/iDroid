@@ -73,6 +73,7 @@ const char* g_guest_env[16];
 bool g_guest_env_all[16];
 int g_nguest_env = 0;
 const char* g_p_core_programs = nullptr;
+const char* g_e_core_programs = nullptr;
 bool g_sileo_enabled = false;
 bool g_tweaks_enabled = false;
 const char* g_panel_env = nullptr;
@@ -537,22 +538,28 @@ bool only_matches(const char* gpath) {
 // in-process exec and a fork inherit it, so put the original mask back when
 // an unlisted helper (or a command started from Terminal) replaces the image.
 void exec_affinity(const char* path) {
-  if (!g_p_core_programs) return;
+  if (!g_p_core_programs && !g_e_core_programs) return;
   static cpu_set_t original;
-  static bool restricted;
+  static const cpu_set_t* active;
   const auto& topo = cpu_topo::info();
   if (!topo.heterogeneous) return;
-  const bool selected = program_matches(path, g_p_core_programs);
-  if (selected == restricted) return;
+  const cpu_set_t* selected = nullptr;
+  if (g_p_core_programs && program_matches(path, g_p_core_programs)) selected = &topo.p_mask;
+  else if (g_e_core_programs && program_matches(path, g_e_core_programs)) selected = &topo.e_mask;
+  if (selected == active) return;
+  // Keep the original mask across a switch between clusters, including a child
+  // of a selected app that execs a program on the other cluster.
+  if (!active && sched_getaffinity(0, sizeof original, &original) != 0) return;
   if (selected) {
-    if (sched_getaffinity(0, sizeof original, &original) != 0) return;
     cpu_set_t allowed;
-    CPU_AND(&allowed, &original, &topo.p_mask);
-    if (CPU_COUNT(&allowed) < 2 || CPU_EQUAL(&original, &allowed)) return;
-    if (!sched_setaffinity(0, sizeof allowed, &allowed)) restricted = true;
-  } else if (!sched_setaffinity(0, sizeof original, &original)) {
-    restricted = false;
+    CPU_AND(&allowed, &original, selected);
+    if (CPU_COUNT(&allowed) >= 2 && !CPU_EQUAL(&original, &allowed) &&
+        !sched_setaffinity(0, sizeof allowed, &allowed)) {
+      active = selected;
+      return;
+    }
   }
+  if (active && !sched_setaffinity(0, sizeof original, &original)) active = nullptr;
 }
 
 // The strings added to a program's environment, into `out` (room for 19): the --system-env
