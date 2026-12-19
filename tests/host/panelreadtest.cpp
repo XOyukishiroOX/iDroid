@@ -16,13 +16,13 @@ static bool pointer_samples() {
   PointerPacer pacer(100);
   std::vector<uint64_t> sent;
   auto emit = [&](const Input& in) { sent.push_back(in.time_ns); };
-  auto send = [&](uint64_t us, uint32_t buttons = 0, uint32_t absolute = 1) {
+  auto send = [&](uint64_t us, uint32_t buttons = 0, uint32_t absolute = 1, uint64_t tick = 0) {
     Input point{};
     point.kind = Input::kPointer;
     point.a = buttons;
     point.b = absolute;
     point.time_ns = us * 1000;
-    pacer.submit(point, us, emit);
+    pacer.submit(point, us, emit, tick);
   };
   send(10000);
   send(12000);
@@ -51,6 +51,31 @@ static bool pointer_samples() {
   if (sent.size() != 13 || sent[11] != 51000000 || sent[12] || pacer.deadline()) return false;
 
   sent.clear();
+  pacer = PointerPacer(100);
+  send(10000, 0, 1, 9000);
+  send(12000, 0, 1, 11000);
+  send(13500, 0, 1, 11000);
+  if (pacer.deadline() != 16000 || sent.size() != 1) return false;
+  send(14000, 1);
+  send(15000);
+  if (sent != std::vector<uint64_t>{10000000, 13500000, 14000000, 15000000} ||
+      pacer.deadline()) return false;
+
+  // At the panel's own rate, do not shift delivery on a single missed tick.
+  sent.clear();
+  send(20000, 0, 1, 11000);
+  send(30000, 0, 1, 11000);
+  send(40000, 0, 1, 31000);
+  send(50000, 0, 1, 31000);
+  send(60000, 0, 1, 51000);
+  if (pacer.deadline() != 62666 || sent.size() != 4) return false;
+  pacer.flush(emit);
+  send(100000, 0, 1, 51000);
+  if (sent.size() != 6 || sent[4] != 60000000 || sent.back() != 100000000 ||
+      pacer.deadline()) return false;
+
+  sent.clear();
+  pacer = PointerPacer(100);
   Input pad{};
   pad.kind = Input::kTrackpad;
   pad.b = 1;

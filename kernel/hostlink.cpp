@@ -137,6 +137,7 @@ uint32_t g_cursor_img_seq = 0;  // under g_lock
 uint32_t g_cursor_w = 0, g_cursor_h = 0;  // under g_lock
 std::vector<uint8_t> g_cursor_rgba;  // under g_lock
 uint32_t g_cursor_pos_seq = 0;  // under g_lock
+std::atomic<uint64_t> g_cursor_tick{0};  // last visible cursor update, monotonic microseconds
 uint32_t g_cursor_pos_hdr[3] = {};  // under g_lock
 uint32_t g_color_seq = 0;  // under g_lock; 0 until the display is given a colour matrix
 float g_color_matrix[9] = {};  // under g_lock
@@ -325,7 +326,8 @@ void* touch_main(void* arg) {
       break;
     }
     const bool motion = in.kind == Input::kPointer || in.kind == Input::kTrackpad;
-    pointer.submit(in, motion ? now_us() : 0, emit);
+    const uint64_t tick = in.kind == Input::kPointer ? g_cursor_tick.load(std::memory_order_relaxed) : 0;
+    pointer.submit(in, motion ? now_us() : 0, emit, tick);
   }
   pointer.flush(emit);
   Input ended{};
@@ -2054,6 +2056,7 @@ void cursor_pos(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t panel_w, 
     g_cursor_pos_hdr[1] = h1;
     g_cursor_pos_hdr[2] = h2;
     ++g_cursor_pos_seq;
+    g_cursor_tick.store(visible ? now_us() : 0, std::memory_order_relaxed);
     pthread_cond_broadcast(&g_cond);
   }
   pthread_mutex_unlock(&g_lock);

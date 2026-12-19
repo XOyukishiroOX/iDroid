@@ -26,7 +26,7 @@ class PointerPacer {
   }
 
   template <class Emit>
-  void submit(const Input& in, uint64_t now, Emit emit) {
+  void submit(const Input& in, uint64_t now, Emit emit, uint64_t tick = 0) {
     const bool pointer = in.kind == Input::kPointer;
     const bool hover = pointer && in.b == 1 && !in.a && !pressed_;
     if (pointer) pressed_ = in.a != 0;
@@ -43,6 +43,7 @@ class PointerPacer {
       next_ = 0;
       pad_ = pad;
     }
+    if (hover && tick) align(now, tick);
     // A small margin absorbs wakeup jitter at the panel's own rate. Anchor
     // to the previous deadline so it doesn't shorten successive intervals.
     if (now + period_ / 8 < next_) {
@@ -61,6 +62,29 @@ class PointerPacer {
   }
 
  private:
+  // WindowServer samples the pointer on its own beat. When a faster
+  // stream is already being coalesced, aim halfway between samples.
+  // At panel rate, intervene only after missed beats near a deadline.
+  void align(uint64_t now, uint64_t tick) {
+    const uint64_t gap = now - last_;
+    if (!next_ || gap > period_ * 3 / 2) {
+      aligned_ = false;
+      misses_ = 0;
+      previous_ = 0;
+    } else if (!aligned_ && tick <= now && now - tick < period_) {
+      if (gap < period_ * 2 / 3 && tick >= last_) {
+        next_ = tick + period_ / 2;
+        aligned_ = true;
+      } else if (previous_ && tick > previous_ + period_ * 3 / 2 &&
+                 now - tick >= period_ * 2 / 3 && ++misses_ >= 2) {
+        next_ = tick + period_ + period_ / 6;
+        aligned_ = true;
+      }
+    }
+    last_ = now;
+    previous_ = tick;
+  }
+
   template <class Emit>
   void deliver(Emit emit) {
     for (unsigned i = 0; i < count_; ++i) emit(samples_[i]);
@@ -69,6 +93,9 @@ class PointerPacer {
 
   static constexpr unsigned kCapacity = 8;
   uint64_t period_, next_ = 0;
+  uint64_t last_ = 0, previous_ = 0;
+  unsigned misses_ = 0;
+  bool aligned_ = false;
   bool pressed_ = false, second_ = false, pad_ = false;
   unsigned count_ = 0;
   Input samples_[kCapacity]{};
