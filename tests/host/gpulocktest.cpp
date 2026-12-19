@@ -65,6 +65,7 @@ void release(uint64_t addr, uint64_t len) { munmap(reinterpret_cast<void*>(addr)
 namespace iosurface {
 // No surface RAM: a surface block call is refused before it reaches the host.
 bool pages_for_gpu(uint32_t, uint64_t, uint64_t, uint64_t*, uint64_t*) { return false; }
+void unhold(uint32_t) {}
 }  // namespace iosurface
 namespace shm {
 void* alloc(size_t n) { return calloc(1, n); }
@@ -182,6 +183,18 @@ struct MockHost {
           rp.struct_out_size = static_cast<uint32_t>(payload.size());
           break;
         }
+        case gpulink::kSurfaceRam:
+          rp.scalars_out = 2;
+          rp.out[0] = 4ull << 20;
+          rp.out[1] = gpulink::kSurfacePolling;
+          pass_fd = region_fd;
+          break;
+        case gpulink::kSurfacePoll:
+          rp.scalars_out = 1;
+          rp.out[0] = 5;  // invalid for a one-surface call
+          if (rq.scalars_in == 3 && rq.in[1] != 17) rp.result = -1;
+          if (rq.in[0] == 99) rp.scalars_out = 0;
+          break;
         case gpulink::kOpen: {
           open_seen.store(true, std::memory_order_release);
           // Held until the test has measured its close: a handshake in flight.
@@ -264,6 +277,16 @@ int main() {
   check(call_result == static_cast<int32_t>(0xE00002D8) /* NotReady */ ||
             call_result == static_cast<int32_t>(0xE00002CD) /* NotOpen */,
         "the call reports the closed client");
+  int ram = -1;
+  uint64_t size = 0;
+  bool polling = false;
+  check(gpu::surface_ram(&ram, &size, &polling) && ram >= 0 && polling,
+        "the host advertises surface polling with the RAM descriptor");
+  const uint32_t ids[] = {11, 17, 21}, bad[] = {99, 17, 21};
+  check(gpu::released_surfaces(ids) == 5, "the surface poll preserves the order of the request");
+  check(!gpu::released_surfaces({ids, 1}) && !gpu::released_surfaces(bad),
+        "an invalid release mask or missing scalar cannot free pixels");
+  gpu::reset_after_fork();  // close cached idle plain connection
   host.stop.store(true, std::memory_order_release);
   host.thread.join();
   for (auto& worker : host.workers) worker.join();

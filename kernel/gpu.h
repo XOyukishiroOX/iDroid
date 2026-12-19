@@ -138,13 +138,16 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
 // CPU's lock of the surface.
 //
 // The surface RAM's file, open in this process, and its size: false where the host has none.
-bool surface_ram(int* fd, uint64_t* size);
+bool surface_ram(int* fd, uint64_t* size, bool* polling = nullptr);
 // A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
 // hold what the GPU drew; a lock that writes has the GPU read them again.
 void surface_lock(uint32_t id, bool read_only);
 // Surface `id` is gone from every process. False where the host still uses its pages, which
 // then are no other surface's.
 bool surface_gone(uint32_t id);
+// On a host with polling, bit i set means the pixels of ids[i] may be reused.
+// A failed exchange releases nothing. No GPU completion wait on the calling thread.
+uint32_t released_surfaces(std::span<const uint32_t> ids);
 // The bytes IOSurface aligns the bytes per row and the plane offsets it works out to, so that the
 // host's GPU can lie a linear image over a surface's pages in place (kernel/iosurface.cpp). It is
 // the device info's linear_row_alignment, read as reims-vgpu's guest kext reads it: a power of two

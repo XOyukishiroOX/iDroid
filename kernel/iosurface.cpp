@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "gpu.h"
+#include "gpu_link.h"
 #include "ipc.h"
 #include "log.h"
 #include "memobj.h"
@@ -79,6 +80,11 @@ struct Table {
   shm::Lock lock;
   uint32_t next_id;
   Surface s[kMaxSurfaces];
+  // FIFO of slots whose last CPU reference is gone but which a GPU block
+  // still names. The lock protects the queue. The count is also a cheap hint.
+  std::atomic<uint32_t> pending;
+  uint32_t head;
+  uint16_t slots[kMaxSurfaces];
   KvStripe kv_locks[kKvLockStripes];
 };
 
@@ -723,17 +729,71 @@ void unpin_local(uint32_t id) {
   }
 }
 
+// Return its memory to the system and guarantee zeros for the next surface.
+bool clear_ram(int fd, const Surface& s) {
+  int rc;
+  do {
+    rc = fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                   static_cast<off_t>(s.ram_at), static_cast<off_t>(s.ram_len));
+  } while (rc < 0 && errno == EINTR);
+  if (rc) {
+    static std::atomic<unsigned> failures{0};
+    if (++failures <= 8) logf("ikernel: IOSurface %u cannot clear its pages: %d", s.id, errno);
+  }
+  return rc == 0;
+}
+
+// A Metal buffer can outlive the IOSurface reference that made it. Waiting here
+// can block the very thread that has to run the buffer's deallocator. Ask once
+// about this surface and a batch of older ones, then let later drops and creates
+// retry. A dying slot is invisible to lookup but still occupied for ram_room.
+// One caller owns each slot, from dequeue through hole punch to final release.
+void retire_surfaces(int fd, Surface* first = nullptr) {
+  shm::QuiesceGuard quiesce;
+  static_assert(gpulink::kScalars <= 32 && kMaxSurfaces <= UINT16_MAX);
+  Surface* batch[gpulink::kScalars];
+  uint32_t ids[gpulink::kScalars];
+  uint32_t n = 0;
+  if (first) batch[n++] = first;
+  if (g->pending.load(std::memory_order_relaxed)) {
+    shm::Hold h(g->lock);
+    uint32_t left = g->pending.load(std::memory_order_relaxed);
+    while (left && n < gpulink::kScalars) {
+      batch[n++] = &g->s[g->slots[g->head]];
+      g->head = (g->head + 1) % kMaxSurfaces;
+      --left;
+    }
+    g->pending.store(left, std::memory_order_relaxed);
+  }
+  if (!n) return;
+  for (uint32_t i = 0; i < n; ++i) ids[i] = batch[i]->id;
+  uint32_t ready = gpu::released_surfaces({ids, n});
+  for (uint32_t i = 0; i < n; ++i) {
+    if ((ready & (1u << i)) && !clear_ram(fd, *batch[i])) ready &= ~(1u << i);
+  }
+  shm::Hold h(g->lock);
+  uint32_t pending = g->pending.load(std::memory_order_relaxed);
+  for (uint32_t i = 0; i < n; ++i) {
+    Surface* s = batch[i];
+    if (ready & (1u << i)) s->used = false;
+    else g->slots[(g->head + pending++) % kMaxSurfaces] = static_cast<uint16_t>(s - g->s);
+  }
+  g->pending.store(pending, std::memory_order_relaxed);
+}
+
 void drop_global(uint32_t id) {
+  Surface* retiring = nullptr;
   bool gone = false, in_ram = false, on_gpu = false;
-  uint64_t ram_at = 0, ram_len = 0;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
     if (s && --s->refs <= 0) {
       gone = true;
-      in_ram = s->in_ram, on_gpu = s->on_gpu, ram_at = s->ram_at, ram_len = s->ram_len;
-      if (in_ram) s->dying = true;  // its part of the surface RAM stays its own for now
-      else s->used = false;
+      in_ram = s->in_ram, on_gpu = s->on_gpu;
+      if (in_ram) {
+        s->dying = true;  // its part of the surface RAM stays its own for now
+        retiring = s;
+      } else s->used = false;
     }
   }
   if (!gone) return;
@@ -748,21 +808,23 @@ void drop_global(uint32_t id) {
     unlink(f);
     return;
   }
-  // The GPU's host writes its copy of a surface to the pixels as it lets go of them, after the
-  // surface's last holder has: the part is given out again only once it has.
-  if (on_gpu && !gpu::surface_gone(id)) {
-    logf("ikernel: IOSurface %u is gone and the GPU's host still uses its pixels: their %llu bytes stay unused",
-         id, (unsigned long long)ram_len);
-    return;
-  }
-  // Its memory back to the system, and zeros for the surface that takes the part next.
   int fd = -1;
   uint64_t ram_size = 0;
-  if (gpu::surface_ram(&fd, &ram_size))
-    fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
+  bool polling = false;
+  if (!gpu::surface_ram(&fd, &ram_size, &polling)) return;
+  if (on_gpu && polling) {
+    retire_surfaces(fd, retiring);
+    return;
+  }
+  // Legacy hosts only acknowledge a single blocking release.
+  if (on_gpu && !gpu::surface_gone(id)) {
+    logf("ikernel: IOSurface %u is gone and the GPU's host still uses its pixels: their %llu bytes stay unused",
+         id, (unsigned long long)retiring->ram_len);
+    return;
+  }
+  if (!clear_ram(fd, *retiring)) return;
   shm::Hold h(g->lock);
-  for (auto& s : g->s)
-    if (s.used && s.dying && s.id == id) s.used = false;
+  retiring->used = false;
 }
 
 // The create/lookup reply ("lock result"): 0x88 bytes, then one 0x98-byte record per
@@ -1237,7 +1299,9 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       int ram_fd = -1;
       uint64_t ram_size = 0, ram_at = 0;
       const uint64_t ram_len = kStatePage + p.alloc_size;
-      bool in_ram = gpu::surface_ram(&ram_fd, &ram_size);
+      bool polling = false;
+      bool in_ram = gpu::surface_ram(&ram_fd, &ram_size, &polling);
+      if (in_ram && polling && g->pending.load(std::memory_order_relaxed)) retire_surfaces(ram_fd);
       {
         shm::Hold h(g->lock);
         in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
@@ -1519,18 +1583,27 @@ bool ram_pixels(uint32_t id, uint64_t base, uint64_t length, uint64_t* at) {
 }
 
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length) {
-  Local l;
-  if (!local(id, &l) || !l.in_ram || base != l.addr + kStatePage || length > l.len - kStatePage) return false;
-  {
-    shm::Hold h(g->lock);
-    Surface* s = find(id);
-    if (!s || !s->in_ram) return false;
-    s->on_gpu = true;
+  // Keep both the local state page and the global slot until the GPU host
+  // has seen the request. A poll before the block is made would see a false
+  // absence and could recycle the pixels while the request is in flight.
+  std::lock_guard<std::mutex> hold(g_local_lock);
+  for (auto& l : g_local) {
+    if (l.id != id || l.refs <= 0) continue;
+    if (!l.in_ram || base != l.addr + kStatePage || length > l.len - kStatePage) return false;
+    {
+      shm::Hold h(g->lock);
+      Surface* s = find(id);
+      if (!s || !s->in_ram) return false;
+      ++s->refs;
+      s->on_gpu = true;
+    }
+    ++l.refs;
+    word(l, kStOnGpu)->store(1);
+    *at = l.ram_at + kStatePage;
+    *pages_length = l.len - kStatePage;
+    return true;
   }
-  word(l, kStOnGpu)->store(1);
-  *at = l.ram_at + kStatePage;
-  *pages_length = l.len - kStatePage;
-  return true;
+  return false;
 }
 
 void cpu_reads(uint32_t id) {

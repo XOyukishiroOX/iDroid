@@ -260,6 +260,7 @@ std::vector<int> g_plain_all;  // includes sockets being connected or waiting fo
 std::mutex g_ram_lock;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
+bool g_ram_polling = false;  // protected by g_ram_lock, negotiated with the RAM fd
 dev_t g_ram_dev;
 ino_t g_ram_ino;
 
@@ -624,11 +625,15 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   if (need_surface_prep) {
     // A surface's block in place (base, length, size, 1, IOSurfaceID, cacheable): the host
     // hears where the surface's pixels lie in the surface RAM. One that lies in none is copied.
+    shm::QuiesceGuard quiesce;
     uint64_t at = 0, length = 0;
     if (!iosurface::pages_for_gpu(static_cast<uint32_t>(in[4]), in[0], in[1], &at, &length))
       return kIOReturnUnsupported;
     const uint64_t more[] = {in[0], in[1], in[2], in[3], in[4], in[5], at, length};
-    return host_method(selector, more, struct_in, struct_out_max, out, struct_out, op, require_open);
+    const int32_t result = host_method(selector, more, struct_in, struct_out_max, out, struct_out,
+                                       op, require_open);
+    iosurface::unhold(static_cast<uint32_t>(in[4]));
+    return result;
   }
   if (selector == kRgfxSelFree && in.size() == 1) {
     // The block leaves the process before the host learns of its release.
@@ -1165,7 +1170,7 @@ int shown(int* link, Shown* out, int max, uint32_t timeout_ms, unsigned feedback
   return gpulink::read_shown(rp, out, max);
 }
 
-bool surface_ram(int* fd, uint64_t* size) {
+bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   if (g_host.empty()) return false;
   std::lock_guard<std::mutex> hold(g_ram_lock);
   if (g_ram_fd >= 0 && g_ram_fd < fileport::kPrivate && !owns_low_ram_fd()) {
@@ -1196,6 +1201,7 @@ bool surface_ram(int* fd, uint64_t* size) {
           g_ram_ino = st.st_ino;
         }
         g_ram_size = rp.out[0];
+        g_ram_polling = rp.scalars_out >= 2 && (rp.out[1] & gpulink::kSurfacePolling);
         g_ram_fd = backing;
       } else if (file >= 0) {
         ::close(file);
@@ -1206,11 +1212,31 @@ bool surface_ram(int* fd, uint64_t* size) {
   if (g_ram_fd < 0) return false;
   *fd = g_ram_fd;
   *size = g_ram_size;
+  if (polling) *polling = g_ram_polling;
   return true;
 }
 
 void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }
 
 bool surface_gone(uint32_t id) { return any_call(gpulink::kSurfaceGone, {id}) == 0; }
+
+uint32_t released_surfaces(std::span<const uint32_t> ids) {
+  if (g_host.empty() || ids.empty() || ids.size() > gpulink::kScalars) return 0;
+  const int fd = take_plain();
+  if (fd < 0) return 0;
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kSurfacePoll;
+  rq.scalars_in = static_cast<uint32_t>(ids.size());
+  rq.scalars_out = 1;
+  std::copy(ids.begin(), ids.end(), rq.in);
+  gpulink::Reply rp{};
+  std::vector<uint8_t> bytes;
+  const bool ok = exchange(fd, rq, nullptr, rp, bytes);
+  give_plain(fd, ok);
+  if (!ok || rp.result || rp.scalars_out != 1 || rp.struct_out_size ||
+      (rp.out[0] >> ids.size())) return 0;
+  return static_cast<uint32_t>(rp.out[0]);
+}
 
 }  // namespace idroid::gpu

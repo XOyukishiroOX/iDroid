@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "../../kernel/gpu.h"
+#include "../../kernel/gpu_link.h"
 #include "../../kernel/iosurface.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/path.h"
@@ -106,13 +107,26 @@ uint32_t g_rows = 64;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
 uint32_t surface_row_alignment() { return g_rows; }
-bool surface_ram(int* fd, uint64_t* size) {
+bool g_polling = false;
+bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   if (g_ram_fd < 0) return false;
+  if (polling) *polling = g_polling;
   *fd = g_ram_fd;
   *size = g_ram_size;
   return true;
 }
 bool surface_gone(uint32_t) { return true; }
+std::atomic<uint32_t> g_busy{0}, g_retired{0};
+bool g_block_all = false;
+uint32_t released_surfaces(std::span<const uint32_t> ids) {
+  uint32_t mask = 0;
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (g_block_all || ids[i] == g_busy.load()) continue;
+    ++g_retired;
+    mask |= 1u << i;
+  }
+  return mask;
+}
 void surface_lock(uint32_t, bool) {}
 }  // namespace gpu
 }  // namespace idroid
@@ -1718,6 +1732,7 @@ int main() {
             if (ops_ok) {
               uint64_t gpu_at = 0, gpu_len = 0;
               if (!iosurface::pages_for_gpu(ram_id, ram_pixels, ram_alloc, &gpu_at, &gpu_len)) ops_ok = false;
+              else iosurface::unhold(ram_id);
 
               std::vector<uint8_t> looked, created, rep;
               if (iosurface::method(4, {ram_id}, "", nullptr, out, looked) != 0) {
@@ -1762,6 +1777,74 @@ int main() {
           iosurface::trap(5, rel_kv);
           iosurface::trap(5, rel_ram);
         }
+        // A buffer deallocator can run after the final CPU release. The
+        // first range must stay reserved until the host acknowledges it.
+        gpu::g_polling = true;
+        auto make = [&](uint64_t* at) -> uint32_t {
+          std::vector<uint8_t> made;
+          if (iosurface::method(0, {}, "", &p, out, made) || made.size() < 0x28) return 0;
+          uint64_t pixels, length, pages;
+          uint32_t id;
+          memcpy(&pixels, made.data(), 8);
+          memcpy(&id, made.data() + 0x18, 4);
+          memcpy(&length, made.data() + 0x20, 8);
+          if (!iosurface::pages_for_gpu(id, pixels, length, at, &pages)) return 0;
+          const uint64_t rel[6] = {id};
+          if (iosurface::trap(5, rel)) return 0;
+          return id;  // only the in-flight request still holds this surface
+        };
+        uint64_t a = 0, b = 0, c = 0;
+        uint32_t first = make(&a);
+        unsigned char marker = 0xa5, got = 0;
+        check(first && a && pwrite(ram_fd, &marker, 1, a) == 1 && !gpu::g_retired.load(),
+              "surface block request pins its pages across the last guest release");
+        gpu::g_busy = first;
+        iosurface::unhold(first);
+        std::vector<uint8_t> lookup;
+        check(iosurface::method(4, {first}, "", nullptr, out, lookup) != 0,
+              "a retired surface is invisible to lookup while the block lives");
+        uint32_t second = make(&b);
+        check(second && b != a, "a busy GPU range is not allocated to the next surface");
+        iosurface::unhold(second);
+        check(gpu::g_retired == 1 && pread(ram_fd, &got, 1, a) == 1 && got == marker,
+              "the host can release a newer surface first without clearing busy pixels");
+        gpu::g_busy = 0;
+        uint32_t third = make(&c);
+        check(third && c == a && gpu::g_retired == 2 && pread(ram_fd, &got, 1, c) == 1 && !got,
+              "a later allocation reclaims and zeroes the range after GPU release");
+        iosurface::unhold(third);
+
+        // Saturate more than a batch, then keep just one old allocation
+        // pinned. It must not starve unrelated entries later in the FIFO.
+        constexpr uint32_t count = 2 * gpulink::kScalars;
+        constexpr uint64_t bytes = uint64_t{count + 1} * 65536;
+        const uint32_t before = gpu::g_retired;
+        bool distinct = ftruncate(ram_fd, bytes) == 0;
+        if (distinct) gpu::g_ram_size = bytes;
+        gpu::g_block_all = true;
+        uint64_t positions[count]{};
+        for (uint32_t i = 0; i < count; ++i) {
+          const uint32_t id = make(&positions[i]);
+          if (!i) gpu::g_busy = id;
+          if (!id || (i && positions[i] <= positions[i - 1])) distinct = false;
+          if (id) iosurface::unhold(id);
+        }
+        check(distinct && gpu::g_retired == before, "two batches of busy surfaces keep distinct ranges");
+        gpu::g_block_all = false;
+        for (unsigned i = 0; i < 2; ++i) {
+          uint64_t at = 0;
+          const uint32_t id = make(&at);
+          if (!id || at == positions[0]) distinct = false;
+          if (id) iosurface::unhold(id);
+        }
+        check(distinct && gpu::g_retired == before + count + 1, "one busy range cannot stall later batches");
+        gpu::g_busy = 0;
+        uint64_t freed = 0;
+        uint32_t last = make(&freed);
+        check(last && freed == positions[0] && gpu::g_retired == before + count + 2,
+              "final deferred range reclaimed exactly once");
+        if (last) iosurface::unhold(last);
+        gpu::g_polling = false;
         gpu::g_ram_fd = -1;
         gpu::g_ram_size = 0;
         close(ram_fd);
