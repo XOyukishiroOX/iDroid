@@ -8,7 +8,7 @@ namespace idroid::hostlink {
 // The panel may report hundreds of absolute positions per refresh. A Mac
 // hover wakes WindowServer and often two applications. Keep the newest
 // position until the next refresh interval. Each connection owns its own
-// pacer. A trackpad's acceleration depends on each individual delta: deliver
+// pacer. Drag paths and trackpad acceleration need each sample. Deliver
 // fast samples together to share a queue wake, preserving their order and
 // timestamps. Flush before any transition, scroll, other input or disconnect.
 class PointerPacer {
@@ -28,11 +28,12 @@ class PointerPacer {
   template <class Emit>
   void submit(const Input& in, uint64_t now, Emit emit, uint64_t tick = 0) {
     const bool pointer = in.kind == Input::kPointer;
-    const bool hover = pointer && in.b == 1 && !in.a && !pressed_;
-    if (pointer) pressed_ = in.a != 0;
+    const bool move = pointer && in.b == 1 && in.a == buttons_;
+    const bool hover = move && !buttons_;
+    if (pointer) buttons_ = in.a;
     const bool pad = in.kind == Input::kTrackpad && in.a == 0 && in.b == 1 && !second_;
     if (in.kind == Input::kTrackpad && in.a == 1) second_ = in.b < 2;
-    if (!period_ || !(hover || pad)) {
+    if (!period_ || !(move || pad)) {
       flush(emit);
       next_ = 0;
       emit(in);
@@ -43,14 +44,14 @@ class PointerPacer {
       next_ = 0;
       pad_ = pad;
     }
-    if (hover && tick) align(now, tick);
+    if (move && tick) align(now, tick);
     // A small margin absorbs wakeup jitter at the panel's own rate. Anchor
     // to the previous deadline so it doesn't shorten successive intervals.
     if (now + period_ / 8 < next_) {
       if (hover) count_ = 0;
       Input& saved = samples_[count_++];
       saved = in;
-      if (pad && !saved.time_ns) saved.time_ns = now * 1000;
+      if (!hover && !saved.time_ns) saved.time_ns = now * 1000;
       if (count_ == kCapacity) deliver(emit);
       return;
     }
@@ -96,7 +97,8 @@ class PointerPacer {
   uint64_t last_ = 0, previous_ = 0;
   unsigned misses_ = 0;
   bool aligned_ = false;
-  bool pressed_ = false, second_ = false, pad_ = false;
+  uint32_t buttons_ = 0;
+  bool second_ = false, pad_ = false;
   unsigned count_ = 0;
   Input samples_[kCapacity]{};
 };

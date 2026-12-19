@@ -61,6 +61,22 @@ static bool pointer_samples() {
   if (sent != std::vector<uint64_t>{10000000, 13500000, 14000000, 15000000} ||
       pacer.deadline()) return false;
 
+  // Drag samples share the wake, never the position. A second button
+  // flushes all preceding points, as do a release and a wheel event.
+  sent.clear();
+  send(15100, 1);
+  send(15200, 1);
+  send(15300, 1);
+  send(15400, 1);
+  if (sent.size() != 2 || !pacer.deadline()) return false;
+  send(15500, 3);
+  send(15600, 3);
+  send(15700, 3);
+  send(15800);
+  if (sent.size() != 8 || pacer.deadline()) return false;
+  for (size_t i = 0; i < sent.size(); ++i)
+    if (sent[i] != (15100 + i * 100) * 1000) return false;
+
   // At the panel's own rate, do not shift delivery on a single missed tick.
   sent.clear();
   send(20000, 0, 1, 11000);
