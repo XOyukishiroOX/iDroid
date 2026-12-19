@@ -551,7 +551,7 @@ final class VideoDecoderLink implements Closeable {
             }
             boolean nv12 = semiPlanar && p[0].getPixelStride() == 1
                     && CameraYuv.isInterleavedNv12(u, p[1].getRowStride(), p[1].getPixelStride(),
-                            v, p[2].getRowStride(), p[2].getPixelStride(), stream.width, stream.height);
+                            v, p[2].getRowStride(), p[2].getPixelStride(), stream.width, stream.height, DisplayLink.LOADED);
             // Send tight, video-range NV12 directly before releasing the Image.
             // The Cb view can end one byte before the last interleaved Cr.
             int row = stream.width, luma = row * stream.height, chroma = luma / 2;

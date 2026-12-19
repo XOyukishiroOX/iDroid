@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <sys/mman.h>
+#include <string.h>
 
 // For source triples a b c, the two destination centres lie at
 // a + (b-a)/4 and c + (b-c)/4. Round once per axis.
@@ -52,6 +53,20 @@ static void scale(uint8_t* dst, const uint8_t* src, int w, int h, int uv) {
     dst += 2 * out;
     src += 3 * w;
   }
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_CameraYuv_sameBytes(JNIEnv* env, jclass type,
+    jobject a, jint first, jobject b, jint second, jint length) {
+  (void)type;
+  if (first < 0 || second < 0 || length <= 0 ||
+      (*env)->GetDirectBufferCapacity(env, a) < (jlong)first + length ||
+      (*env)->GetDirectBufferCapacity(env, b) < (jlong)second + length)
+    return JNI_FALSE;
+  const uint8_t* u = (*env)->GetDirectBufferAddress(env, a);
+  const uint8_t* v = (*env)->GetDirectBufferAddress(env, b);
+  if (!u || !v) return JNI_FALSE;
+  // Two views of the same decoder memory need no reads at all.
+  return u + first == v + second || memcmp(u + first, v + second, (size_t)length) == 0;
 }
 
 JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_VideoFrames_reduce(JNIEnv* env, jclass type,
