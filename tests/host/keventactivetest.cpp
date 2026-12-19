@@ -439,6 +439,46 @@ void test_large_sparse_and_truncation() {
         "large: close(kq) reclaimed slot and lists");
 }
 
+// Another queue may watch a kqueue descriptor (e.g. a dispatch read source).
+// A notification for an event already collected must not continuously re-arm it.
+void test_queue_readiness() {
+  int inner = static_cast<int>(kqueue_create().v0);
+  int outer = static_cast<int>(kqueue_create().v0);
+  int alias = dup(inner);
+  check(alias >= 0, "nested: dup");
+  fd_duplicated(inner, alias);
+  auto readable = [](int fd) {
+    pollfd p{fd, POLLIN, 0};
+    return poll(&p, 1, 0) == 1 && (p.revents & POLLIN);
+  };
+  Event64 watch{static_cast<uint64_t>(alias), EVFILT_READ, EV_ADD | EV_DISPATCH, 0, 0, 0, {}};
+  Event64 out{};
+  check(kevent64_call(outer, &watch, 1, nullptr, 0, 0) == 0, "nested: observe alias");
+  Event64 events[] = {{1, EVFILT_USER, EV_ADD | EV_CLEAR, NOTE_TRIGGER, 0, 0, {}},
+                      {2, EVFILT_USER, EV_ADD | EV_CLEAR, NOTE_TRIGGER, 0, 0, {}}};
+  check(kevent64_call(inner, events, 2, nullptr, 0, 0) == 0, "nested: trigger two");
+  check(kevent64_call(outer, nullptr, 0, &out, 1, 1000) == 1 && out.data == 2, "nested: two pending");
+  check(kevent64_call(inner, nullptr, 0, &out, 1, 0) == 1 && readable(alias), "nested: one remains");
+  fd_closed(inner);
+  close(inner);
+  check(kevent64_call(alias, nullptr, 0, &out, 1, 0) == 1 && !readable(alias), "nested: last drained");
+  watch.flags = EV_ENABLE;
+  check(kevent64_call(outer, &watch, 1, &out, 1, 30) == 0, "nested: no replay after rearm");
+  Event64 level{3, EVFILT_USER, EV_ADD, NOTE_TRIGGER, 0, 0, {}};
+  check(kevent64_call(alias, &level, 1, &out, 1, 0) == 1 && readable(alias), "nested: still level ready");
+  check(kevent64_call(outer, nullptr, 0, &out, 1, 1000) == 1 && out.data == 1, "nested: new wake after drain");
+  for (auto flag : {EV_DISABLE, EV_ENABLE, EV_DELETE}) {
+    level.flags = flag;
+    level.fflags = 0;
+    check(kevent64_call(alias, &level, 1, nullptr, 0, 0) == 0 && readable(alias) == (flag == EV_ENABLE),
+          "nested: descriptor follows enabled active events");
+  }
+  fd_closed(outer);
+  close(outer);
+  fd_closed(alias);
+  close(alias);
+}
+
 void test_flags_and_mutations() {
   ipc::mock_reset();
   auto kr = kqueue_create();
@@ -1004,6 +1044,7 @@ void test_reset_after_fork() {
 int main() {
   alarm(30);
   idroid::kevent::test_large_sparse_and_truncation();
+  idroid::kevent::test_queue_readiness();
   idroid::kevent::test_flags_and_mutations();
   idroid::kevent::test_workq_and_workloop();
   idroid::kevent::test_ending_workloop_waiter();

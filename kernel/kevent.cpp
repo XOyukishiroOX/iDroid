@@ -113,7 +113,7 @@ struct Knote {
 struct Kq {
   bool used;
   bool workq;
-  int fd;  // one live descriptor for signal_kq; dup shares the same eventfd
+  int fd;  // live nonblocking eventfd for poll and nested queues, shared by dup
   std::atomic<uint32_t> seq;
   std::atomic<uint32_t> waiters;
   uint32_t active_refs;  // active fd_closed()/kevent() calls holding this kq index
@@ -420,7 +420,17 @@ void active_list_remove(int i) {
   uint16_t id = static_cast<uint16_t>(i + 1);
   uint16_t prev = k.active_prev, next = k.active_next;
   if (next == id) {
-    g_kqs[k.kq].active_head = 0;
+    Kq& q = g_kqs[k.kq];
+    q.active_head = 0;
+    // A dispatch read source observing this queue re-arms after each delivery.
+    // Leaving the eventfd readable after the last event sends it straight back
+    // to an empty queue. Drain all accumulated notifications under g_lock, in
+    // the same critical section as signal_kq, including on disable and delete.
+    if (q.fd >= 0) {
+      uint64_t count;
+      ssize_t n;
+      do n = read(q.fd, &count, sizeof count); while (n < 0 && errno == EINTR);
+    }
   } else {
     g_knotes[prev - 1].active_next = next;
     g_knotes[next - 1].active_prev = prev;
@@ -467,7 +477,10 @@ void signal_kq(int kq) {
   q.seq.fetch_add(1, std::memory_order_release);
   if (q.waiters.load(std::memory_order_relaxed) > 0) queue_wake(&q.seq, true);
   uint64_t one = 1;
-  if (q.fd >= 0) { ssize_t r = write(q.fd, &one, 8); (void)r; }
+  if (q.fd >= 0) {
+    ssize_t n;
+    do n = write(q.fd, &one, sizeof one); while (n < 0 && errno == EINTR);
+  }
 }
 
 uint32_t g_hook_gen = 0;
@@ -1500,6 +1513,19 @@ int send_space(int fd) {
   return room > 0 ? room : 1;
 }
 
+int kq_from_fd(int fd);
+
+// XNU's EVFILT_READ on another kqueue reports the number of pending events.
+// Only used for a nested watch, where FIONREAD on the eventfd is unavailable.
+int queued_events(int kq) {
+  uint16_t head = g_kqs[kq].active_head;
+  if (!head) return 0;
+  int count = 1;
+  for (uint16_t cur = g_knotes[head - 1].active_next; cur != head; cur = g_knotes[cur - 1].active_next)
+    ++count;
+  return count;
+}
+
 // Called with g_lock held; may drop it to receive a message.
 bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool stack_data) {
   Knote& k = g_knotes[i];
@@ -1543,11 +1569,15 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       int avail = 0;
       if (k.kev.filter == EVFILT_READ) {
         if (ioctl(fd, FIONREAD, &avail) != 0) {
-          // A listening socket: the data is its queue's length in XNU, which Linux does not
-          // tell. One at least, or it would not be readable.
-          int listening = 0;
-          socklen_t len = sizeof listening;
-          avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
+          if (int nested = kq_from_fd(fd); nested >= 0) {
+            avail = queued_events(nested);
+          } else {
+            // A listening socket: the data is its queue's length in XNU, which Linux does not
+            // tell. One at least, or it would not be readable.
+            int listening = 0;
+            socklen_t len = sizeof listening;
+            avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
+          }
         } else if (avail == 0 && trap::icmp_poll_err_is_readable(fd)) {
           avail = 56;
         }
@@ -1696,8 +1726,11 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     if (k.used && !k.dying && k.enabled && k.active) {
       // Round-robin: requeue a still-active knote at the tail so level-triggered
       // or multi-message knotes do not starve other pending events.
-      active_list_remove(i);
-      active_list_add(i);
+      // A lone event is already at the tail. Do not clear its queue's readiness.
+      if (k.active_next != i + 1) {
+        active_list_remove(i);
+        active_list_add(i);
+      }
     } else {
       active_list_remove(i);
     }
