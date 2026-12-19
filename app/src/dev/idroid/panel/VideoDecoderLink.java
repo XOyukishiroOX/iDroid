@@ -542,9 +542,15 @@ final class VideoDecoderLink implements Closeable {
             ByteBuffer y = origin(p[0], crop.left, crop.top);
             ByteBuffer u = origin(p[1], crop.left / 2, crop.top / 2);
             ByteBuffer v = origin(p[2], crop.left / 2, crop.top / 2);
+            boolean nativePlanes = DisplayLink.LOADED && frames.width == stream.width
+                    && y.isDirect() && u.isDirect() && v.isDirect();
             if (p010) {
                 if (p[0].getPixelStride() != 2 || p[1].getPixelStride() != 4 || p[2].getPixelStride() != 4)
                     throw new IOException("Bad P010 pixel strides");
+                if (nativePlanes) {
+                    frames.write(out, tag, y, u, v, p, fullRange);
+                    return true;
+                }
                 if (pixels == null) pixels = new byte[stream.width * stream.height * 3];
                 stream.packP010(pixels, y, p[0].getRowStride(), u, p[1].getRowStride(), v, p[2].getRowStride());
                 return false;
@@ -562,6 +568,10 @@ final class VideoDecoderLink implements Closeable {
                 u.limit(u.position() + chroma - 1);
                 v.limit(v.position() + chroma - 1);
                 frames.write(out, tag, y, u, v);
+                return true;
+            }
+            if (nv12 && nativePlanes) {
+                frames.write(out, tag, y, u, v, p, fullRange);
                 return true;
             }
             if (pixels == null) pixels = new byte[luma + chroma];
