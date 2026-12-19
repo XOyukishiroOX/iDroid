@@ -3,6 +3,7 @@
 // Run in a standalone Mac guest. Use a private scratch arena for each run.
 #include <errno.h>
 #include <stdio.h>
+#include <signal.h>
 #include <sys/ipc.h>
 #include <sys/sem.h>
 #include <sys/wait.h>
@@ -16,8 +17,10 @@ int main(void) {
   int s = semget(key, 2, IPC_CREAT | IPC_EXCL | 0600);
   CHECK(s >= 0);
   CHECK(semget(key, 1, 0) == s);
+  CHECK(semget(key, 3, IPC_CREAT | IPC_EXCL | 0600) == -1 && errno == EINVAL);
   CHECK(semget(key, 2, IPC_CREAT | IPC_EXCL | 0600) == -1 && errno == EEXIST);
   CHECK(semctl(s, 0, SETVAL, 2) == 0);
+  CHECK(semctl(s, 0, GETPID) == getpid());
   CHECK(semctl(s, 0, GETVAL) == 2);
 
   // The second operation would block. The first must not change the set.
@@ -38,8 +41,22 @@ int main(void) {
   CHECK(waitpid(p, &status, 0) == p && status == 0);
   CHECK(semctl(s, 0, GETVAL) == 2);
   CHECK(semctl(s, 1, GETVAL) == 0);
+  // A killed lock holder cannot run the normal on_exit cleanup.
+  p = fork();
+  CHECK(p >= 0);
+  if (!p) {
+    struct sembuf lock = {0, -1, SEM_UNDO}, block = {1, -1, 0};
+    if (semop(s, &lock, 1)) _exit(4);
+    semop(s, &block, 1);
+    _exit(5);
+  }
+  int waiting = 0;
+  for (int i = 0; i < 200 && !(waiting = semctl(s, 1, GETNCNT)); ++i) usleep(5000);
+  CHECK(kill(p, SIGKILL) == 0 && waitpid(p, &status, 0) == p);
+  CHECK(waiting == 1 && semctl(s, 1, GETNCNT) == 0 && semctl(s, 0, GETVAL) == 2);
   unsigned short a[2] = {5, 4}, b[2] = {0};
   CHECK(semctl(s, 0, SETALL, a) == 0);
+  CHECK(semctl(s, 0, GETPID) == getpid() && semctl(s, 1, GETPID) == getpid());
   CHECK(semctl(s, 0, GETALL, b) == 0 && b[0] == 5 && b[1] == 4);
   CHECK(semctl(s, 0, IPC_RMID) == 0);
   CHECK(semctl(s, 0, GETVAL) == -1 && errno == EINVAL);

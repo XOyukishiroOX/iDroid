@@ -367,6 +367,8 @@ void release_slot(Proc& p) {
 }
 
 void finish_cleanup(int slot, int task, int32_t pid) {
+  // A reaping parent must see SEM_UNDO even if task destruction is deferred.
+  sysv_sem::release(pid);
   if (g_self != 0) {
     Wakes w;  // the initial process's EVFILT_PROC watchers, if this finds it gone
     {
@@ -392,7 +394,6 @@ void finish_cleanup(int slot, int task, int32_t pid) {
     const Proc& p = g->procs[slot];
     if (p.pid != pid || (p.task_gone && !p.cleanup_pending)) return;
   }
-  sysv_sem::release(pid);
   ipc::task_destroy(task, pid);
   shm::Hold h(g->lock);
   Proc& p = g->procs[slot];

@@ -44,16 +44,21 @@ struct SemSet {
   Info info;
   Values values;
   int32_t last[kSems];
-  int waiting[kSems], zero[kSems];
   std::atomic<uint32_t> changed;
 };
 struct Adjustment {
   int32_t pid, id, index, delta;
 };
+// Track owners so a dead process cannot leave a permanent GETNCNT/GETZCNT.
+struct Waiter {
+  int32_t pid, id, index;
+  bool zero;
+};
 struct Table {
   shm::Lock lock;
   SemSet sets[kSets];
   Adjustment undo[1024];
+  Waiter waiters[1024];
 };
 Table* table;
 
@@ -112,6 +117,7 @@ void init() { table = shm::make<Table>(); }
 void release(int32_t pid) {
   if (!table || pid <= 0) return;
   shm::Hold h(table->lock);
+  for (auto& w : table->waiters) if (w.pid == pid) w = {};
   for (auto& u : table->undo) {
     if (u.pid != pid) continue;
     if (auto* s = lookup(u.id)) {
@@ -133,9 +139,9 @@ Sys get(int32_t key, int count, int flags) {
       continue;
     }
     if (!key || s.info.key != key) continue;
-    if ((flags & kCreate) && (flags & kExclusive)) return Sys::fail(d::EEXIST_);
     if (!permitted(s.info, cred, (flags >> 6) & 6)) return Sys::fail(d::EACCES_);
     if (count < 0 || count > s.info.count) return Sys::fail(d::EINVAL_);
+    if ((flags & kCreate) && (flags & kExclusive)) return Sys::fail(d::EEXIST_);
     return Sys::ok(identifier(s));
   }
   if (key && !(flags & kCreate)) return Sys::fail(d::ENOENT_);
@@ -153,13 +159,12 @@ Sys get(int32_t key, int count, int flags) {
   i.change = time(nullptr);
   empty->values.fill(0);
   std::fill_n(empty->last, count, 0);
-  std::fill_n(empty->waiting, count, 0);
-  std::fill_n(empty->zero, count, 0);
   return Sys::ok(identifier(*empty));
 }
 
 Sys control(int id, int index, int command, uint64_t arg) {
   const auto cred = proc::cred();
+  const int32_t pid = proc::self_pid();
   shm::Hold h(table->lock);
   auto* s = lookup(id);
   if (!s) return Sys::fail(d::EINVAL_);
@@ -180,22 +185,25 @@ Sys control(int id, int index, int command, uint64_t arg) {
     case Set: {
       Info next{};
       if (!trap::copy_in(&next, arg, sizeof next)) return Sys::fail(d::EFAULT_);
-      if (cred.euid && (next.uid != i.uid || (next.gid != i.gid && next.gid != cred.egid)))
-        return Sys::fail(d::EPERM_);
       i.uid = next.uid;
       i.gid = next.gid;
       i.mode = next.mode & 0777;
       break;
     }
     case Stat: return trap::copy_out(arg, &i, sizeof i) ? Sys::ok() : Sys::fail(d::EFAULT_);
-    case GetNcnt: return Sys::ok(s->waiting[index]);
-    case GetZcnt: return Sys::ok(s->zero[index]);
+    case GetNcnt: case GetZcnt: {
+      int count = 0;
+      for (const auto& w : table->waiters)
+        if (w.pid && w.id == id && w.index == index && w.zero == (command == GetZcnt)) ++count;
+      return Sys::ok(count);
+    }
     case GetPid: return Sys::ok(s->last[index]);
     case GetVal: return Sys::ok(s->values[index]);
     case GetAll: return trap::copy_out(arg, s->values.data(), bytes) ? Sys::ok() : Sys::fail(d::EFAULT_);
     case SetVal:
       if (static_cast<uint32_t>(arg) > kMax) return Sys::fail(d::ERANGE_);
       s->values[index] = static_cast<uint16_t>(arg);
+      s->last[index] = pid;
       clear_undo(id, index);
       break;
     case SetAll: {
@@ -203,6 +211,7 @@ Sys control(int id, int index, int command, uint64_t arg) {
       if (!trap::copy_in(v.data(), arg, bytes)) return Sys::fail(d::EFAULT_);
       for (auto value : v) if (value > kMax) return Sys::fail(d::ERANGE_);
       s->values = v;
+      std::fill_n(s->last, i.count, pid);
       clear_undo(id);
       break;
     }
@@ -219,7 +228,8 @@ Sys operate(int id, uint64_t addr, int count) {
   if (count && !trap::copy_in(ops, addr, count * sizeof(Op))) return Sys::fail(d::EFAULT_);
   const auto cred = proc::cred();
   const int32_t pid = proc::self_pid();
-  int* waiter = nullptr;
+  ThreadHost* th = current_thread();
+  Waiter* waiter = nullptr;
   bool interrupted = false;
   for (;;) {
     SemSet* s;
@@ -227,8 +237,9 @@ Sys operate(int id, uint64_t addr, int count) {
     {
       shm::Hold h(table->lock);
       s = lookup(id);
+      if (waiter) *waiter = {};
       if (!s) return Sys::fail(waiter ? kRemoved : d::EINVAL_);
-      if (waiter) --*waiter;
+      if (!permitted(s->info, cred, 2)) return Sys::fail(d::EACCES_);
       if (interrupted || thread_ending()) return Sys::fail(d::EINTR_);
       waiter = nullptr;
       auto values = s->values;
@@ -237,12 +248,17 @@ Sys operate(int id, uint64_t addr, int count) {
       for (int n = 0; n < count; ++n) {
         const auto [index, delta, flags] = ops[n];
         if (index >= s->info.count) return Sys::fail(kBadIndex);
-        if (!permitted(s->info, cred, delta ? 2 : 4)) return Sys::fail(d::EACCES_);
         int next = values[index] + delta;
         if (next > kMax) return Sys::fail(d::ERANGE_);
         if (next < 0 || (!delta && next)) {
           if (flags & kNowait) return Sys::fail(d::EAGAIN_);
-          waiter = delta ? &s->waiting[index] : &s->zero[index];
+          for (auto& w : table->waiters) {
+            if (w.pid) continue;
+            w = {pid, id, index, delta == 0};
+            waiter = &w;
+            break;
+          }
+          if (!waiter) return Sys::fail(d::ENOSPC_);
           break;
         }
         values[index] = next;
@@ -263,10 +279,15 @@ Sys operate(int id, uint64_t addr, int count) {
         }
         return Sys::ok();
       }
-      ++*waiter;
       seq = s->changed.load();
     }
-    shm::wait(&s->changed, seq, -1, &interrupted);
+    // The set slots are permanent. Publish the wait word before checking
+    // pending signals so a signal in the check-to-sleep gap changes seq.
+    if (th) __atomic_store_n(&th->location_wait, &s->changed, __ATOMIC_RELEASE);
+    interrupted = thread_ending() || (th && guest_signal_has_pending(th));
+    if (!interrupted) shm::wait(&s->changed, seq, -1, &interrupted);
+    if (th) __atomic_store_n(&th->location_wait, nullptr, __ATOMIC_RELEASE);
+    if (th && guest_signal_has_pending(th)) interrupted = true;
   }
 }
 }  // namespace idroid::sysv_sem
