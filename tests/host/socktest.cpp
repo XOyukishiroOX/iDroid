@@ -914,6 +914,11 @@ int main() {
   tcp_endpoints::Tuple tuple{};
   check("connected TCP snapshot", !fstat(client, &socket_id) && tcp_endpoints::lookup(socket_id, tuple) &&
         tuple.state == 4 && tuple.remote_port == port);
+  int alias = dup(client);
+  check("replace a duplicate with the listener", alias >= 0 && dup2(listener, alias) == alias);
+  tcp_endpoints::disconnected(alias, socket_id);
+  check("reused fd keeps original snapshot intact", tcp_endpoints::lookup(socket_id, tuple));
+  close(alias);
   linger reset{1, 0};
   check("request a peer reset", !setsockopt(server, SOL_SOCKET, SO_LINGER, &reset, sizeof reset));
   close(server);

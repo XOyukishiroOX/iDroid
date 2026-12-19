@@ -52,6 +52,17 @@ inline bool lookup(const struct stat& st, Tuple& result) {
   return false;
 }
 
+inline void disconnected(int fd, const struct stat& st) {
+  // A different thread can replace this descriptor before getpeername.
+  // An alias can still keep the original connection alive.
+  struct stat current{};
+  if (fstat(fd, &current) || !S_ISSOCK(current.st_mode)) return;
+  Bucket& bucket = buckets[st.st_ino % kBuckets];
+  shm::Hold h(bucket.lock);
+  for (auto& entry : bucket.entries)
+    if (matches(entry, st) && matches(entry, current)) entry = {};
+}
+
 inline void connected(int fd) {
   if (!buckets) return;
   int proto = 0;
@@ -65,12 +76,7 @@ inline void connected(int fd) {
   if (getpeername(fd, reinterpret_cast<sockaddr*>(&remote), &b)) {
     // A reset leaves the same open socket, so the identity alone cannot
     // invalidate its previous ESTABLISHED tuple. Keep transient errors out.
-    if (errno == ENOTCONN) {
-      Bucket& bucket = buckets[st.st_ino % kBuckets];
-      shm::Hold h(bucket.lock);
-      for (auto& entry : bucket.entries)
-        if (matches(entry, st)) entry = {};
-    }
+    if (errno == ENOTCONN) disconnected(fd, st);
     return;
   }
   if (local.ss_family != remote.ss_family) return;
