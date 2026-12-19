@@ -4,6 +4,7 @@
 // Android does not expose another process's socket endpoints through /proc.
 // Keep the TCP tuples the guest kernel observed. A lookup still needs a live
 // descriptor, validated by proc_info's usual access and file-type checks.
+#include <cerrno>
 #include <cstring>
 #include <linux/tcp.h>
 #include <netinet/in.h>
@@ -60,8 +61,19 @@ inline void connected(int fd) {
   sockaddr_storage local{}, remote{};
   socklen_t a = sizeof local, b = sizeof remote;
   if (fstat(fd, &st) || !S_ISSOCK(st.st_mode) ||
-      getsockname(fd, reinterpret_cast<sockaddr*>(&local), &a) ||
-      getpeername(fd, reinterpret_cast<sockaddr*>(&remote), &b) || local.ss_family != remote.ss_family) return;
+      getsockname(fd, reinterpret_cast<sockaddr*>(&local), &a)) return;
+  if (getpeername(fd, reinterpret_cast<sockaddr*>(&remote), &b)) {
+    // A reset leaves the same open socket, so the identity alone cannot
+    // invalidate its previous ESTABLISHED tuple. Keep transient errors out.
+    if (errno == ENOTCONN) {
+      Bucket& bucket = buckets[st.st_ino % kBuckets];
+      shm::Hold h(bucket.lock);
+      for (auto& entry : bucket.entries)
+        if (matches(entry, st)) entry = {};
+    }
+    return;
+  }
+  if (local.ss_family != remote.ss_family) return;
   Tuple t{};
   // Linux TCP_INFO states to Darwin's TSI_S_* (bsd/sys/proc_info.h).
   tcp_info info{};
