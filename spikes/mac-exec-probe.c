@@ -5,10 +5,28 @@
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/wait.h>
 #include <stdio.h>
 #include <unistd.h>
 
 static atomic_int ready;
+static pthread_mutex_t mutex;
+static pthread_rwlock_t rw;
+static pid_t child;
+static char writer[16];
+static volatile sig_atomic_t received;
+
+static void handler(int sig) { received = sig; }
+
+static void* blocked(void* arg) {
+  ++ready;
+  if (arg == &mutex) pthread_mutex_lock(&mutex);
+  else if (arg == &rw) pthread_rwlock_rdlock(&rw);
+  else waitpid(child, NULL, 0);
+  return NULL;
+}
 
 static void* sibling(void* sleep) {
   ++ready;
@@ -17,13 +35,19 @@ static void* sibling(void* sleep) {
 }
 
 static void* replace(void* path) {
-  char* args[] = {path, "after", NULL};
+  char* args[] = {path, "after", writer, NULL};
   execv(path, args);
   _exit(12);
 }
 
 int main(int argc, char** argv) {
-  if (argc == 2 && argv[1][0] == 'a') {
+  if (argc == 3 && argv[1][0] == 'a') {
+    close(atoi(argv[2]));
+    int status;
+    if (waitpid(-1, &status, 0) < 0 || status != 0) return 14;
+    if (signal(SIGUSR1, handler) == SIG_ERR || kill(getpid(), SIGUSR1)) return 15;
+    for (int i = 0; !received && i < 100; ++i) usleep(5000);
+    if (received != SIGUSR1) return 16;
     usleep(120000);
     thread_act_array_t ports = NULL;
     mach_msg_type_number_t count = 0;
@@ -31,10 +55,27 @@ int main(int argc, char** argv) {
     printf("after exec: pid=%d task_threads=%d count=%u\n", getpid(), r, count);
     return r || count != 1;
   }
+  // Keep a sibling in waitpid until the new image closes the pipe writer.
+  int gate[2];
+  if (pipe(gate)) return 17;
+  snprintf(writer, sizeof writer, "%d", gate[1]);
+  child = fork();
+  if (child < 0) return 18;
+  if (!child) {
+    close(gate[1]);
+    char c;
+    _exit(read(gate[0], &c, 1) != 0);
+  }
+  close(gate[0]);
+  if (pthread_mutex_init(&mutex, NULL) || pthread_mutex_lock(&mutex) ||
+      pthread_rwlock_init(&rw, NULL) || pthread_rwlock_wrlock(&rw)) return 19;
   pthread_t t;
+  if (pthread_create(&t, NULL, blocked, &mutex) || pthread_create(&t, NULL, blocked, &rw) ||
+      pthread_create(&t, NULL, blocked, NULL)) return 20;
   if (pthread_create(&t, NULL, sibling, NULL) || pthread_create(&t, NULL, sibling, argv) ||
       pthread_create_suspended_np(&t, NULL, sibling, NULL)) return 11;
-  while (ready != 2) usleep(5000);
+  while (ready != 5) usleep(5000);
+  usleep(50000);
   if (argc == 1) replace(argv[0]);
   if (pthread_create(&t, NULL, replace, argv[0])) return 13;
   for (;;) usleep(100000);

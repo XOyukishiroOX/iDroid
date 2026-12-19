@@ -856,7 +856,9 @@ void reset_after_fork() {
   new (&g_calls_lock) std::mutex();
   g_calls = {};
   if (g_host.empty()) {
-    g_slot = -1;  // the parent's, by its pid in the table
+    // Exec retains the PID and must release its record slot. A fork child
+    // only forgets its local reference (give_back checks the holder PID).
+    give_back();
   } else {
     for (int fd : g_idle) ::close(fd);
     for (int fd : g_busy) ::close(fd);
