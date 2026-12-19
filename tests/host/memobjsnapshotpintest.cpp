@@ -158,6 +158,34 @@ int main() {
     vm::release(src, len);
     memobj::collect_unlocked();
   }
+  {
+    // A user file can have the same directory and leaf name as an entry.
+    // Its map must not be silently replaced by a private ikernel snapshot.
+    constexpr uint64_t prefix = len - vm::kPage;
+    char dir[512], name[544];
+    snprintf(dir, sizeof dir, "%s/.ikernel-shm/.ikernel-shm", root);
+    snprintf(name, sizeof name, "%s/mem-1", dir);
+    if (mkdir(dir, 0700)) fatal("create lookalike directory");
+    int fd = open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0 || ftruncate(fd, prefix) ||
+        mmap(reinterpret_cast<void*>(src), prefix, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0) == MAP_FAILED ||
+        mmap(reinterpret_cast<void*>(src + prefix), vm::kPage, PROT_READ,
+             MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED ||
+        mmap(reinterpret_cast<void*>(dst), len, PROT_READ | PROT_WRITE,
+             MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED)
+      fatal("map lookalike prefix");
+    close(fd);
+    memobj::bump_maps_gen();
+    memobj::MapInfo before{}, after{};
+    check(memobj::map_info(src, &before) && before.hi == src + prefix &&
+          !memobj::vm_copy(src, len, dst) && memobj::map_info(src, &after) &&
+          before.hi == after.hi && !strcmp(before.path, after.path),
+          "a similarly named file keeps its original backing");
+    vm::release(src, len);
+    vm::release(dst, len);
+    memobj::collect_unlocked();
+    if (unlink(name) || rmdir(dir)) fatal("remove lookalike prefix");
+  }
   // The child's inherited private mapping survives the original descriptor,
   // port, and parent mapping. The fixture's host_pids only knows the parent,
   // so a maps scan alone would release this file too early.

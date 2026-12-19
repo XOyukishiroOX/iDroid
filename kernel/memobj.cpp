@@ -328,6 +328,29 @@ EntrySnapshot snapshot_entry_locked(int i) {
   return {e.used, e.immutable, e.backing, e.base, e.size};
 }
 
+// /proc/maps uses canonical paths even when the shm path includes "..".
+// A similar-looking name elsewhere in the guest must keep its own backing.
+enum class BackingFile { kOther, kInternal, kUnknown };
+
+BackingFile backing_file(const char* mapped, int fd = -1) {
+  const char* leaf = strrchr(mapped, '/');
+  if (!leaf || strncmp(leaf, "/mem-", 5) || leaf[5] < '1' || leaf[5] > '9')
+    return BackingFile::kOther;
+  int id = 0;
+  for (const char* p = leaf + 5; *p; ++p) {
+    if (*p < '0' || *p > '9') return BackingFile::kOther;
+    id = id * 10 + (*p - '0');
+    if (id >= kEntries) return BackingFile::kOther;
+  }
+  char name[path::kMax + 64];
+  file_of(id, name, sizeof name);
+  struct stat want{}, got{};
+  if (stat(name, &want) || (fd >= 0 ? fstat(fd, &got) : stat(mapped, &got)))
+    return BackingFile::kUnknown;
+  return want.st_dev == got.st_dev && want.st_ino == got.st_ino
+             ? BackingFile::kInternal : BackingFile::kOther;
+}
+
 // A Linux file mapping holds its open file description (and therefore its
 // flock) across close, VMA splits, CoW faults and fork. Take a shared lock
 // before mapping each private backing. These files are internal to ikernel.
@@ -1303,7 +1326,7 @@ bool extend_cow_guard(uint64_t addr, uint64_t split, uint64_t end, int prot) {
   const uint64_t gen = g_maps_gen.load(std::memory_order_acquire);
   MapInfo part;
   if (!map_info(addr, &part) || part.shared || part.prot != PROT_READ || part.hi != split ||
-      !strstr(part.path, "/.ikernel-shm/mem-")) return false;
+      backing_file(part.path) != BackingFile::kInternal) return false;
   if (!map_info(split, &part) || part.lo != split || part.hi < end || part.shared ||
       part.prot != prot || (part.path[0] && strncmp(part.path, "[anon:", 6))) return false;
   LocalGuard lg;
@@ -2860,20 +2883,11 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
     int fd = open(mi.path, (dst_prot & PROT_WRITE) && mi.shared && !copy ? O_RDWR | O_CLOEXEC
                                                                        : O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
-      // The configured shm directory may contain ".." while /proc/maps
-      // gives its canonical spelling. Only lock our own backing files.
-      const char* leaf = strrchr(mi.path, '/');
-      if (g && g->mapping_locks.load(std::memory_order_acquire) &&
-          leaf && !strncmp(leaf, "/mem-", 5)) {
-        char name[path::kMax + 64];
-        const int n = snprintf(name, sizeof name, "%s%s", path::shm_dir(), leaf);
-        struct stat want{}, got{};
-        if (n <= 0 || static_cast<size_t>(n) >= sizeof name || fstat(fd, &got) || stat(name, &want)) {
-          if (strstr(mi.path, "/.ikernel-shm/mem-"))
-            g->mapping_locks.store(false, std::memory_order_release);
-        } else if (want.st_dev == got.st_dev && want.st_ino == got.st_ino) {
-          track_mapping_fd(fd);
-        }
+      if (g && g->mapping_locks.load(std::memory_order_acquire)) {
+        const auto backing = backing_file(mi.path, fd);
+        if (backing == BackingFile::kInternal) track_mapping_fd(fd);
+        else if (backing == BackingFile::kUnknown && strstr(mi.path, "/.ikernel-shm/mem-"))
+          g->mapping_locks.store(false, std::memory_order_release);
       }
       int mf = (mi.shared && !copy ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED;
       int prot = dst_prot;
