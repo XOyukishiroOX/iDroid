@@ -346,6 +346,8 @@ bool assumed_identity();
 extern const char* g_guest_env[16];
 extern bool g_guest_env_all[16];
 extern int g_nguest_env;
+// Optional comma-separated executable names for performance-core affinity.
+extern const char* g_p_core_programs;
 extern bool g_sileo_enabled;  // read-only boot decision for the installer
 extern bool g_tweaks_enabled;
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
