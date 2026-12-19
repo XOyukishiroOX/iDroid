@@ -21,7 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
-#include <vector>
+#include <optional>
 
 #include "entry_maps.h"
 #include "ipc.h"
@@ -126,6 +126,15 @@ constexpr int kLocalMaps = 512;
 LocalMap g_local[kLocalMaps];
 int g_local_used = 0;
 Lock g_local_lock;
+
+// Concurrent first copies of one source must not replace each other's
+// transient guard. Serialize those lookups before consulting the CoW table,
+// independently of the lock used by write faults.
+Lock g_snapshot_locks[64];
+
+Lock& snapshot_lock(uint64_t source) {
+  return g_snapshot_locks[((source >> 14) ^ (source >> 22) ^ (source >> 30)) & 63];
+}
 std::atomic<uint32_t> g_local_count{0};
 std::atomic<uint32_t> g_cow_count{0};
 
@@ -1285,6 +1294,43 @@ bool begin_cow_guard(uint64_t addr, uint64_t len, int orig_prot) {
   return true;
 }
 
+// A resized snapshot can have a private anonymous extension. Clients may
+// edit the original pages, protect both parts while exporting a snapshot,
+// then restore write access. Check the two mappings together. Only a clean
+// CoW prefix can extend over a writable tail. A frozen private copy of an
+// internal entry may have dropped its CoW record on the last write.
+bool extend_cow_guard(uint64_t addr, uint64_t split, uint64_t end, int prot) {
+  const uint64_t gen = g_maps_gen.load(std::memory_order_acquire);
+  MapInfo part;
+  if (!map_info(addr, &part) || part.shared || part.prot != PROT_READ || part.hi != split ||
+      !strstr(part.path, "/.ikernel-shm/mem-")) return false;
+  if (!map_info(split, &part) || part.lo != split || part.hi < end || part.shared ||
+      part.prot != prot || (part.path[0] && strncmp(part.path, "[anon:", 6))) return false;
+  LocalGuard lg;
+  if (g_maps_gen.load(std::memory_order_acquire) != gen) return false;
+  LocalMap* prefix = nullptr;
+  for (int i = 0; i < g_local_used; ++i) {
+    LocalMap& m = g_local[i];
+    if (m.lo >= end || m.hi <= addr) continue;
+    if (m.lo != addr || m.hi != split || m.entry_id <= 0 || !m.immutable ||
+        !m.cow_ro || m.shared || m.orig_prot != prot) return false;
+    prefix = &m;
+  }
+  if (prefix) {
+    // Guarding just the tail leaves the prefix intact on mprotect failure.
+    if ((prot & PROT_WRITE) && mprotect(reinterpret_cast<void*>(split), end - split, PROT_READ))
+      return false;
+    prefix->entry_id = 0;
+    prefix->file_off = 0;
+    prefix->hi = end;
+  } else if (prot != PROT_READ || !insert_slot_locked({addr, end, 0, 0, prot, true, false, true})) {
+    return false;
+  }
+  g_regions.forget(addr, end);
+  bump_maps_gen();
+  return true;
+}
+
 // Finalizes a cow_guard into a real MAP_PRIVATE | PROT_READ mapping on mem-<idx> if no
 // concurrent write invalidated the guard during the snapshot copy.
 bool commit_cow_guard(uint64_t addr, uint64_t len, int idx, int fd, int orig_prot) {
@@ -1994,6 +2040,7 @@ void reset_local() {
   g_regions.reset(false);
   g_copy_busy.clear(std::memory_order_relaxed);
   new (&g_local_lock) Lock();
+  for (Lock& l : g_snapshot_locks) new (&l) Lock();
   // Readers stop at g_local_used and insertion overwrites a whole slot.
   // Leave the inactive table pages shared instead of dirtying them at exec.
   g_local_used = 0;
@@ -2011,6 +2058,7 @@ void reset_lock_after_fork() {
   g_regions.reset(true);
   g_copy_busy.clear(std::memory_order_relaxed);
   new (&g_local_lock) Lock();
+  for (Lock& l : g_snapshot_locks) new (&l) Lock();
   new (&g_completed_lock) Lock();
   memset(g_completed, 0, sizeof g_completed);
   g_completed_next = 0;
@@ -2093,6 +2141,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
 
   ensure_table();
 
+  Hold source_guard(snapshot_lock(src));
   // Fast path 1: src is already backed by a clean immutable CoW snapshot.
   SnapshotBacking sm;
   if (find_local_snapshot(src, size, &sm)) {
@@ -2128,19 +2177,39 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   // Fast path 2: first large copy of a private readable mapping -> create ONE immutable
   // snapshot entry, remap both src (if private) and dst as MAP_PRIVATE|PROT_READ CoW.
   MapInfo mi;
-  if (map_info(src, &mi) && mi.lo <= src && src + size <= mi.hi) {
+  if (map_info(src, &mi) && mi.lo <= src) {
+    const bool extension = src + size > mi.hi;
+    if (extension && (mi.shared || mi.prot != PROT_READ || (mi.hi & (vm::kPage - 1))))
+      return copy_bytes(src, size, dst, /*dst_checked=*/true);
     int src_prot = mi.prot;
-    const bool uniform_src = uniform_logical_prot(src, src + size, mi.prot, &src_prot);
+    const bool uniform_src = uniform_logical_prot(src, std::min(src + size, mi.hi), mi.prot, &src_prot);
+    if (extension && (!uniform_src || !snapshot_prot(src_prot)))
+      return copy_bytes(src, size, dst, /*dst_checked=*/true);
     const bool readable = uniform_src ? ((src_prot & PROT_READ) != 0) : ((mi.prot & PROT_READ) != 0);
     if (readable) {
       int idx = -1;
       int fd = new_backing(size, &idx, /*immutable=*/true);
       if (fd >= 0) {
-        bool guarded = uniform_src && !mi.shared && begin_cow_guard(src, size, src_prot);
+        const bool guarded = extension ? extend_cow_guard(src, mi.hi, src + size, src_prot)
+                                       : uniform_src && !mi.shared && begin_cow_guard(src, size, src_prot);
+        if (extension && !guarded) {
+          close(fd);
+          discard_new_entry(idx);
+          return copy_bytes(src, size, dst, /*dst_checked=*/true);
+        }
         void* tmp = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (tmp != MAP_FAILED) {
-          if (!guarded || !copy_sparse_snapshot(tmp, src, size, idx, mi))
+          if (extension) {
+            if (int kr = stage_source(tmp, src, size)) {
+              munmap(tmp, size);
+              abort_cow_guard(src, size);
+              close(fd);
+              discard_new_entry(idx);
+              return kr;
+            }
+          } else if (!guarded || !copy_sparse_snapshot(tmp, src, size, idx, mi)) {
             safe_copy_from_guest(tmp, src, size, idx);
+          }
           munmap(tmp, size);
 
           bool src_mapped = guarded && commit_cow_guard(src, size, idx, fd, src_prot);
@@ -2215,6 +2284,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
   std::vector<ShareSlice> slices;
   bool any_exec_slice = false;
   bool need_exec_rw = false;
+  std::optional<Hold> source_guard;
 
   if (!named_create) {
     addr = vm::round_down(offset);
@@ -2223,6 +2293,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     // Reuse local mappings before a /proc lookup or a new backing file. An immutable
     // snapshot can span distinct logical protections; shared extraction is unchanged.
     if (want_copy) {
+      if (len >= kCowMinSize) source_guard.emplace(snapshot_lock(addr));
       SnapshotBacking lm;
       if (find_local_snapshot(addr, len, &lm)) {
         int idx = new_view(lm.entry_id, lm.file_off, len, /*imm_filter=*/1);

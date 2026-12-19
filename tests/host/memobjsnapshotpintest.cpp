@@ -3,6 +3,7 @@
 // Reuse the host test's IPC/VM stubs, then exercise the real lookup's lifetime
 // contract while another thread removes its last mapping and collects entries.
 #include <sys/wait.h>
+#include <thread>
 #define main existing_memobjtest_main
 #include "memobjtest.cpp"
 #undef main
@@ -80,6 +81,81 @@ int main() {
     check(released, split ? "split lookup releases its pin at scope exit"
                           : "single lookup releases its pin at scope exit");
     memobj::port_gone(replacement);
+    memobj::collect_unlocked();
+  }
+  // A resized buffer can consist of one protected snapshot and a new
+  // anonymous tail. Readers of the same version should share one snapshot.
+  enum class Tail { kPrivate, kFrozen, kShared, kMixed };
+  for (Tail kind : {Tail::kPrivate, Tail::kFrozen, Tail::kShared, Tail::kMixed}) {
+    const bool shared_tail = kind == Tail::kShared;
+    const bool frozen = kind == Tail::kFrozen;
+    constexpr uint64_t prefix = len - vm::kPage;
+    constexpr uint64_t buffer = src + 2 * len;
+    constexpr int readers = 6;
+    auto alloc = [&](uint64_t at, size_t n, bool shared = false) {
+      if (mmap(reinterpret_cast<void*>(at), n, PROT_READ | PROT_WRITE, MAP_ANONYMOUS |
+               MAP_FIXED | (shared ? MAP_SHARED : MAP_PRIVATE), -1, 0) == MAP_FAILED)
+        fatal("allocate extended snapshot");
+      memobj::bump_maps_gen();
+    };
+    alloc(src, len);
+    alloc(buffer, len);
+    for (int i = 0; i < readers; ++i) alloc(dst + i * len, len);
+    memset(reinterpret_cast<void*>(src), 0x2a, prefix);
+    if (memobj::vm_copy(src, prefix, buffer)) fatal("make snapshot prefix");
+    if (shared_tail) alloc(buffer + prefix, vm::kPage, true);
+    memset(reinterpret_cast<void*>(buffer + prefix), 0x6e, vm::kPage);
+    auto protect = [&](uint64_t n, int prot) {
+      memobj::on_protect(buffer, n, prot);
+      if (mprotect(reinterpret_cast<void*>(buffer), n, prot)) fatal("change snapshot access");
+    };
+    if (frozen || kind == Tail::kMixed) {
+      // Real clients edit the first private page, freeze the store for
+      // readers, then restore write access before building another version.
+      memobj::prepare_write(buffer, prefix);
+      *reinterpret_cast<uint8_t*>(buffer) = 0x2b;
+      protect(frozen ? len : prefix, PROT_READ);
+    }
+    std::atomic<int> ready{0};
+    std::atomic<bool> ok{true};
+    std::thread workers[readers];
+    for (int i = 0; i < readers; ++i) workers[i] = std::thread([&, i] {
+      ++ready;
+      while (ready.load() < readers) std::this_thread::yield();
+      if (memobj::vm_copy(buffer, len, dst + i * len)) ok.store(false);
+    });
+    for (auto& worker : workers) worker.join();
+    check(ok.load(), "concurrent copies of extended snapshot succeed");
+    {
+      memobj::SnapshotBacking pin;
+      bool joined = memobj::find_local_snapshot(buffer, len, &pin);
+      check(joined == (kind == Tail::kPrivate || frozen),
+            "only a private extension with matching access can join a snapshot");
+      bool all = true;
+      if (joined) {
+        for (int i = 0; i < readers; ++i)
+          all &= maps_snapshot(dst + i * len, pin.entry_id, 0);
+        check(all, "concurrent readers share the extended snapshot");
+      }
+    }
+    if (frozen || kind == Tail::kMixed) {
+      memobj::Region r{};
+      check(memobj::region(buffer, &r) && r.prot == PROT_READ, "read-only prefix stays read-only");
+      protect(frozen ? len : prefix, PROT_READ | PROT_WRITE);
+    }
+    memobj::prepare_write(buffer, len);
+    memset(reinterpret_cast<void*>(buffer), 0xc3, len);
+    bool intact = true;
+    for (int i = 0; i < readers; ++i) {
+      auto* p = reinterpret_cast<const uint8_t*>(dst + i * len);
+      intact &= p[0] == ((frozen || kind == Tail::kMixed) ? 0x2b : 0x2a) &&
+                p[prefix - 1] == 0x2a && p[prefix] == 0x6e && p[len - 1] == 0x6e;
+      vm::release(dst + i * len, len);
+    }
+    check(intact && *reinterpret_cast<const uint8_t*>(src) == 0x2a,
+          "rewriting prefix and tail leaves all copies intact");
+    vm::release(buffer, len);
+    vm::release(src, len);
     memobj::collect_unlocked();
   }
   // The child's inherited private mapping survives the original descriptor,
