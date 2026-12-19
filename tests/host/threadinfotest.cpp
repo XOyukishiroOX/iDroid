@@ -291,7 +291,12 @@ Ledger ledger_of(uint64_t) { return Ledger::kNone; }
 int logical_prot(uint64_t, int p) { return p; }
 bool cow_fault(uint64_t) { return false; }
 bool prepare_write(uint64_t, uint64_t) { return false; }
-bool region(uint64_t, Region*) { return false; }
+static Region test_region{};
+bool region(uint64_t addr, Region* out) {
+  if (!test_region.hi || addr >= test_region.hi) return false;
+  *out = test_region;
+  return true;
+}
 bool region_from_maps_fd(int, uint64_t, Region*) { return false; }
 }  // namespace memobj
 
@@ -500,8 +505,46 @@ static void check_budget(long available, int expected_level, bool capped) {
   check(proc::host_reads == (capped ? 1 : 0), "task fallback count");
 }
 
+static void check_resident_pages() {
+  constexpr size_t page = 16384;
+  void* storage = mmap(nullptr, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (storage == MAP_FAILED) {
+    check(false, "allocate test region");
+    return;
+  }
+  const uint64_t base = (reinterpret_cast<uint64_t>(storage) + page - 1) & ~(page - 1);
+  auto* bytes = reinterpret_cast<volatile unsigned char*>(base);
+  bytes[4096] = 1;
+  bytes[8192] = 2;  // same guest page
+  bytes[2 * page - 1] = 3;
+  auto query = [&](bool shared, uint32_t count) {
+    memobj::test_region = {base, base + 2 * page, 0, 3, shared};
+    uint32_t body[] = {0, 1, 0, 0, 12, count};
+    memcpy(body + 2, &base, 8);
+    mig::Request rq{};
+    rq.id = 4816;
+    rq.size = 24 + sizeof body;
+    rq.remote = 0x4003;
+    rq.local = 0x2003;
+    rq.body = reinterpret_cast<uint8_t*>(body);
+    if (!mig::parse(rq)) return false;
+    trap::Ctx ctx{};
+    uint32_t reply[32] = {}, size = 0;
+    uint64_t notifier = 0;
+    mig::serve(ctx, mig::Kobj::kTask, rq, reinterpret_cast<uint8_t*>(reply), sizeof reply, &size, &notifier);
+    if (count < 5) return size == 36 && reply[8] == kKernInvalidArgument;
+    return size == 88 && reply[6] == 1 && reply[7] == 0 && reply[16] == 5 &&
+           reply[19] == (shared ? 0u : 2u) && reply[20] == (shared ? 2u : 0u) &&
+           reply[21] == (shared ? 4u : 2u);
+  };
+  check(query(false, 5) && query(true, 16) && query(false, 4), "VM_REGION_TOP_INFO guest resident pages");
+  memobj::test_region = {};
+  munmap(storage, 3 * page);
+}
+
 int main() {
   check_method_replies();
+  check_resident_pages();
   constexpr uint32_t kSelfPort = 0x5003;
   constexpr uint64_t kSelfTsd = 0x16f012340ull;
   prctl(PR_SET_NAME, "twoyi-test", 0, 0, 0);
