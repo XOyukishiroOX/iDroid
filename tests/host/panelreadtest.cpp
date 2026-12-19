@@ -8,10 +8,73 @@
 #include <vector>
 
 #include "../../kernel/panel_reader.h"
+#include "../../kernel/pointer_pacer.h"
 
 using namespace idroid::hostlink;
 
+static bool pointer_samples() {
+  PointerPacer pacer(100);
+  std::vector<uint64_t> sent;
+  auto emit = [&](const Input& in) { sent.push_back(in.time_ns); };
+  auto send = [&](uint64_t us, uint32_t buttons = 0, uint32_t absolute = 1) {
+    Input point{};
+    point.kind = Input::kPointer;
+    point.a = buttons;
+    point.b = absolute;
+    point.time_ns = us * 1000;
+    pacer.submit(point, us, emit);
+  };
+  send(10000);
+  send(12000);
+  send(14000);
+  send(16000);
+  if (sent.size() != 1 || pacer.deadline() != 20000) return false;
+  pacer.flush(emit);
+  if (sent.back() != 16000000 || pacer.deadline()) return false;
+  send(21000);
+  send(22000, 1);
+  send(23000, 1);
+  send(24000);  // release
+  send(25000, 0, 0);
+  send(26000, 0, 0);
+  if (sent != std::vector<uint64_t>{10000000, 16000000, 21000000, 22000000, 23000000,
+                                     24000000, 25000000, 26000000}) return false;
+  send(30000);
+  send(34000);
+  send(40100);
+  send(49800);
+  if (sent.size() != 11 || pacer.deadline()) return false;
+  send(51000);
+  Input wheel{};
+  wheel.kind = Input::kWheel;
+  pacer.submit(wheel, 0, emit);
+  if (sent.size() != 13 || sent[11] != 51000000 || sent[12] || pacer.deadline()) return false;
+
+  sent.clear();
+  Input pad{};
+  pad.kind = Input::kTrackpad;
+  pad.b = 1;
+  for (uint64_t i = 1; i <= 25; ++i) {
+    pad.time_ns = 70000000 + i;
+    pacer.submit(pad, 70000 + i * 250, emit);
+  }
+  if (sent.size() != 25 || pacer.deadline()) return false;
+  pacer.submit(pad, 77000, emit);
+  if (!pacer.deadline()) return false;
+  pad.a = 1;
+  pad.b = 0;
+  pacer.submit(pad, 77100, emit);
+  pad.b = 1;
+  pad.a = 0;
+  pacer.submit(pad, 77200, emit);
+  pacer.submit(pad, 77300, emit);
+  if (sent.size() != 29 || pacer.deadline()) return false;
+  for (uint64_t i = 1; i <= 25; ++i) if (sent[i - 1] != 70000000 + i) return false;
+  return true;
+}
+
 int main() {
+  if (!pointer_samples()) return 1;
   std::vector<uint8_t> stream;
   std::vector<size_t> sizes;
   // Each record's length as the panel writes it, not as the reader computes it.

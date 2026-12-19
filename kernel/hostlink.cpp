@@ -34,9 +34,11 @@
 #include <vector>
 
 #include "battery.h"
+#include "identity.h"
 #include "sensors.h"
 #include "log.h"
 #include "panel_reader.h"
+#include "pointer_pacer.h"
 #include "pidfd.h"
 #include "shm.h"
 #include "torch.h"
@@ -162,6 +164,8 @@ bool write_all(int fd, const void* p, size_t n) {
   return true;
 }
 
+uint64_t now_us();
+
 // Reads the client's input until it closes the connection.
 void* touch_main(void* arg) {
   pthread_setname_np(pthread_self(), "panel-touch");
@@ -169,7 +173,26 @@ void* touch_main(void* arg) {
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
   PanelReader reader;
-  auto receive = [fd](uint8_t* p, size_t n) { return recv(fd, p, n, 0); };
+  PointerPacer pointer(identity::mac() ? std::max(g_refresh_hz, 60) : 0);
+  auto emit = [](const Input& event) {
+    if (InputSink sink = g_sink.load()) sink(event);
+  };
+  auto receive = [&](uint8_t* p, size_t n) -> ssize_t {
+    // No extra system call for input at or below the refresh rate. When a
+    // fast mouse stops, deliver the last sample even if no more bytes arrive.
+    if (const uint64_t deadline = pointer.deadline()) {
+      const uint64_t now = now_us();
+      if (now < deadline) {
+        timespec wait{0, static_cast<long>((deadline - now) * 1000)};
+        pollfd input{fd, POLLIN, 0};
+        int ready = ppoll(&input, 1, &wait, nullptr);
+        if (ready < 0) return -1;
+        if (ready > 0) return recv(fd, p, n, 0);
+      }
+      pointer.flush(emit);
+    }
+    return recv(fd, p, n, 0);
+  };
   uint64_t at = 0;  // when the client's touches happened, as it last said
   float pen_pressure = 0.f, pen_altitude = 0.f, pen_azimuth = 0.f;
   while (const uint8_t* pkt = reader.next(receive)) {
@@ -301,8 +324,10 @@ void* touch_main(void* arg) {
     } else {
       break;
     }
-    if (InputSink sink = g_sink.load()) sink(in);
+    const bool motion = in.kind == Input::kPointer || in.kind == Input::kTrackpad;
+    pointer.submit(in, motion ? now_us() : 0, emit);
   }
+  pointer.flush(emit);
   Input ended{};
   ended.kind = Input::kDisconnected;
   ended.source = fd;
