@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:28:41 +0800
+Subject: [PATCH] graphics: keep a cleared output and its later composite in
+ one commit
+
+A pass can clear a shared destination before rendering the scene offscreen. On a second queue a copy sometimes showed only this clear when the output was loaded again for the final pass. Inspect the first color target and preserve the command buffer when it is reloaded. Keep splitting for load-first frames and unrelated attachments.
+
+Upstream-Status: Pending
+Signed-off-by: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+---
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 68 ++++++++++++++++++-
+ 1 file changed, 67 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 063597ca7c84a39e2ed2d80158a2cc572f66db26..89c856b4802182cf63f20ce9519969d60a3bd327 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -1398,6 +1398,38 @@ fn names_order(ops: &[u8]) -> bool {
+     take(ops).order.is_some()
+ }
+ 
++/// A frame may clear its output before rendering an intermediate scene and load
++/// that output again for the final composite. Committing the clear on its own can
++/// expose a cleared frame to another queue copying the shared texture. Keep this
++/// pair in one command buffer. Ordinary load-first passes need no second look.
++fn reloads_clear(ops: &[u8]) -> bool {
++    const LOAD: u32 = 1;
++    const CLEAR: u32 = 2;
++    let mut passes = op_bodies(ops)
++        .filter(|&(tag, _)| tag == RGFX_OP_ENCODER_BEGIN_RENDER)
++        .map(|(_, body)| {
++            let pass = read::<RgfxRenderPassDesc>(body)?;
++            if pass.color_count == 0 {
++                return None;
++            }
++            read::<RgfxRenderPassColorAttachment>(
++                body.get(RGFX_RENDER_PASS_COLOR_OFFSET as usize..)?,
++            )
++        });
++    let Some(Some(first)) = passes.next() else {
++        return false;
++    };
++    first.texture_obj_id != 0
++        && first.load_action == CLEAR
++        && passes.flatten().any(|next| {
++            next.load_action == LOAD
++                && next.texture_obj_id == first.texture_obj_id
++                && next.level == first.level
++                && next.slice == first.slice
++                && next.depth_plane == first.depth_plane
++        })
++}
++
+ /// Each op of the op stream `ops`, in stream order: its tag and its body, read in place. It stops
+ /// at an op it cannot step past, as the walk does.
+ pub(super) fn op_bodies(mut ops: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+@@ -2528,7 +2560,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         }
+         // Committed in parts as it is walked, where it may be ([`super::split`]): a buffer of a
+         // context whose walk is not ordered, that waits for no event and is behind none that does.
+-        let mut split = (!ordered && held.is_none() && !behind)
++        let mut split = (!ordered && held.is_none() && !behind && !reloads_clear(ops))
+             .then_some(self.context)
+             .flatten()
+             .map(|context| Splitting {
+@@ -5576,6 +5608,40 @@ mod tests {
+         (p, dec)
+     }
+ 
++    #[test]
++    fn a_clear_reloaded_for_a_composite_keeps_the_output_whole() {
++        let pass = |texture_obj_id, load_action, slice| {
++            let mut body = RgfxRenderPassDesc {
++                color_count: 1,
++                ..Default::default()
++            }
++            .as_bytes()
++            .to_vec();
++            body.extend_from_slice(
++                RgfxRenderPassColorAttachment {
++                    texture_obj_id,
++                    load_action,
++                    slice,
++                    ..Default::default()
++                }
++                .as_bytes(),
++            );
++            let mut stream = op(RGFX_OP_ENCODER_BEGIN_RENDER, &body);
++            stream.extend(op(RGFX_OP_ENCODER_END, &[]));
++            stream
++        };
++
++        let mut scene = pass(4, 2, 0);
++        scene.extend(pass(5, 2, 0));
++        scene.extend(pass(5, 1, 0));
++        scene.extend(pass(4, 1, 1));
++        assert!(!reloads_clear(&scene));
++        scene.extend(pass(4, 1, 0));
++        assert!(reloads_clear(&scene));
++        assert!(!reloads_clear(&[pass(4, 1, 0), scene].concat()));
++        assert!(!reloads_clear(&op(RGFX_OP_ENCODER_BEGIN_RENDER, &[])));
++    }
++
+     /// An `ENCODER_BEGIN_RENDER` body: one colour attachment (texture 4, clear then
+     /// store) over a 1920×1080 target.
+     fn begin_render_body() -> Vec<u8> {
