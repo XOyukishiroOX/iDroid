@@ -784,6 +784,13 @@ int main() {
       const auto nested = mount + "/Nested", temp = root3_s + "/private/var/tmp/staged";
       check(mkdir_p(root3_s + nested) && !trap::set_casefold_volume(nested.c_str()),
             "reject ambiguous spelling below a folded parent");
+      if (geteuid() != 0) {
+        const std::string ancestor = root3_s + parent;
+        struct stat prior{};
+        check(!stat(ancestor.c_str(), &prior) && !chmod(ancestor.c_str(), 0300) &&
+                  !trap::set_casefold_volume(mount.c_str()), "reject an unreadable mount ancestor");
+        check(!chmod(ancestor.c_str(), prior.st_mode & 0777), "restore fixture permissions");
+      }
       check(trap::set_casefold_volume(mount.c_str()), "configure folded directory");
       const auto dev = trap::volume_dev(folder.c_str());
       check(dev != kSystem && touch(root3_s + doc) && recover(dev, doc) && !recover(kSystem, doc),

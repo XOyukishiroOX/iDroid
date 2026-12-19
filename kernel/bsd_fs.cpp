@@ -614,7 +614,8 @@ int document_flags(int fd, uint32_t* flags, uint32_t* id, bool finish = false, b
 // Linux casefold is per directory, even on a single Mac Data volume. Report
 // the lookup rules of the queried directory, or the parent for a file. Keep
 // the case-sensitive default on filesystems without FS_IOC_GETFLAGS.
-bool folds_names(const char* host_path, int fd, const struct stat& st) {
+bool folds_names(const char* host_path, int fd, const struct stat& st, bool* known = nullptr) {
+  if (known) *known = false;
   if (!d::g_macos_ssv || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode))) return false;
   constexpr int mode = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
   int dir;
@@ -640,9 +641,10 @@ bool folds_names(const char* host_path, int fd, const struct stat& st) {
   }
   if (dir < 0) return false;
   int flags = 0;
-  bool folded = ioctl(dir, FS_IOC_GETFLAGS, &flags) == 0 && (flags & FS_CASEFOLD_FL);
+  const bool ok = ioctl(dir, FS_IOC_GETFLAGS, &flags) == 0;
   close(dir);
-  return folded;
+  if (known) *known = ok;
+  return ok && (flags & FS_CASEFOLD_FL);
 }
 
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
@@ -1438,7 +1440,8 @@ bool set_casefold_volume(const char* guest) {
   // name the same mount without matching its bytewise mount-table entry.
   for (char* slash = strrchr(hp, '/'); slash && slash >= hp + path::root_len(); slash = strrchr(hp, '/')) {
     *slash = 0;
-    if (lstat(hp, &st) || !S_ISDIR(st.st_mode) || folds_names(hp, -1, st)) return false;
+    bool known;
+    if (lstat(hp, &st) || !S_ISDIR(st.st_mode) || folds_names(hp, -1, st, &known) || !known) return false;
   }
   strcpy(g_fold_mount, guest);
   g_fold_len = strlen(guest);
