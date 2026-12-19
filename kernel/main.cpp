@@ -62,7 +62,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
-          "[--bluetooth-socket PATH] "
+          "[--bluetooth-socket PATH] [--direct-lookup] "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
           "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
@@ -227,6 +227,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
     else if (!strcmp(argv[i], "--sileo")) sileo_enabled = true;
     else if (!strcmp(argv[i], "--tweaks")) proc::g_tweaks_enabled = true;
+    else if (!strcmp(argv[i], "--direct-lookup")) path::g_direct_lookup = true;
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();

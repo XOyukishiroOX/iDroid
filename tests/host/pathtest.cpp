@@ -213,6 +213,54 @@ int main() {
   snprintf(want, sizeof want, "%s/", root);
   expect("/.nofollow/", 0, want);
 
+  // The optional single-lookup path must agree with the walk and must not
+  // reuse the previous identity of a writable directory.
+  {
+    at("/Users", p); mkdir(p, 0755);
+    at("/Users/app", p); mkdir(p, 0755);
+    at("/Users/app/cache", p); mkdir(p, 0755);
+    at("/Users/app/cache/.file", p); if (FILE* f = fopen(p, "w")) fclose(f);
+    darwin::g_macos_ssv = true;
+    // Match the kernel's opt-in on Android hosts with older syscall filters.
+#ifdef __ANDROID__
+    path::g_direct_lookup = getenv("IDROID_TEST_DIRECT_LOOKUP") != nullptr;
+#else
+    path::g_direct_lookup = true;
+#endif
+    const char* file = "/Users/app/cache/.file";
+    char host[path::kMax], guest[path::kMax];
+    struct stat st{}, expected{};
+    bool have = false;
+    if (stat(p, &expected) || path::resolve_stat(file, true, host, &st, &have) || !have ||
+        strcmp(host, p) || st.st_ino != expected.st_ino || st.st_dev != expected.st_dev ||
+        path::resolve(file, true, host, guest) || strcmp(host, p) || strcmp(guest, file)) {
+      fprintf(stderr, "FAIL mutable path spelling or metadata\n");
+      ++failures;
+    }
+    expect("/Users/app//cache/./.file", 0, p);
+    expect("/Users/app/cache/../cache/.file", 0, p);
+    expect("/Users/app/cache/.file/..", darwin::ENOTDIR_);
+    at("/Users/app/cache/new", want);
+    expect("/Users/app/cache/new", 0, want);
+    unlink(p);
+    at("/Users/app/cache", p); rmdir(p);
+    if (symlink("/dir", p)) { perror("symlink"); ++failures; }
+    expect("/Users/app/cache", 0, p, false);
+    expect("/Users/app/cache/file", darwin::ELOOP_, nullptr, true, true);
+    expect("/.nofollow/Users/app/cache/file", darwin::ELOOP_);
+    at("/dir/file", want);
+    expect("/Users/app/cache/file", 0, want);
+    unlink(p);
+    if (symlink("../../other", p)) { perror("symlink"); ++failures; }
+    at("/other", want);
+    expect("/Users/app/cache", 0, want);
+    unlink(p);
+    at("/Users/app", p); rmdir(p);
+    at("/Users", p); rmdir(p);
+    path::g_direct_lookup = false;
+    darwin::g_macos_ssv = false;
+  }
+
   // System path cache: writable iOS roots (g_macos_ssv == false) must never cache
   // symlinks across mutations, while sealed macOS roots cache eligible entries, reuse
   // final lstat metadata in resolve_stat, and stay race-free on slot collisions.

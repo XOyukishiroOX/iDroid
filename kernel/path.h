@@ -14,6 +14,9 @@ namespace idroid::path {
 
 inline constexpr size_t kMax = 4096;
 
+// Set once at startup on hosts that allow openat2.
+inline bool g_direct_lookup = false;
+
 // Fast decimal formatters for hot /proc and shm paths (avoids __vfprintf overhead).
 inline char* append_u64(char* dst, char* end, uint64_t v) {
   char tmp[24];

@@ -6,6 +6,9 @@
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
+#if __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#endif
 #include <string>
 #include <string_view>
 #include <sys/file.h>
@@ -170,6 +173,39 @@ void fork_child() {
   t_cwd.clear();
 }
 
+// Use only on hosts known to allow openat2 (some Android syscall filters
+// predate it). Check the entire spelling on every lookup. In particular, no
+// cached assumption about a writable directory survives a rename or symlink
+// replacement. Resolving symlinks still requires the guest-root rules below.
+static bool direct_lookup(const char* path, size_t n, bool follow_last, char* host,
+                          struct stat* st_out, bool* have_st) {
+#if defined(SYS_openat2) && defined(RESOLVE_NO_SYMLINKS)
+  if (!darwin::g_macos_ssv || path[0] != '/' || n < 10 || path[n - 1] == '/') return false;
+  if (strncmp(path, "/Users/", 7) && strncmp(path, "/Applications/", 14) &&
+      strncmp(path, "/Library/", 9) && strncmp(path, "/private/var/", 13)) return false;
+  for (size_t i = 0; i < n; ++i) {
+    if (path[i] == 0) return false;
+    if (path[i] != '/') continue;
+    const char* s = path + i + 1;
+    if (*s == '/' || (*s == '.' && (!s[1] || s[1] == '/' ||
+        (s[1] == '.' && (!s[2] || s[2] == '/'))))) return false;
+  }
+  if (!to_host(path, host)) return false;
+  struct open_how how{};
+  how.flags = O_PATH | O_CLOEXEC;
+  // O_PATH | O_NOFOLLOW may pin a final symlink itself, never its target.
+  if (!follow_last) how.flags |= O_NOFOLLOW;
+  how.resolve = RESOLVE_NO_SYMLINKS;
+  int fd = static_cast<int>(syscall(SYS_openat2, AT_FDCWD, host, &how, sizeof how));
+  if (fd < 0) return false;
+  if (follow_last && st_out && have_st) *have_st = fstat(fd, st_out) == 0;
+  close(fd);
+  return true;
+#else
+  return false;
+#endif
+}
+
 static int resolve_impl(const char* guest, bool follow_last, char* host_out, char* guest_out,
                         const char* base, bool no_link_anywhere,
                         struct stat* st_out, bool* have_st) {
@@ -180,7 +216,15 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   size_t plen = strlen(guest);
   if (plen >= kMax) return darwin::ENAMETOOLONG_;
   if (plen == 0) return darwin::ENOENT_;
-  memcpy(pending, guest, plen + 1);
+  memcpy(pending, guest, plen);
+  pending[plen] = 0;
+  if (g_direct_lookup && !no_link_anywhere &&
+      direct_lookup(pending, plen, follow_last, tmp, st_out, have_st)) {
+    if (guest_out) memcpy(guest_out, pending, plen + 1);
+    memcpy(host_out, tmp, g_root_len + plen + 1);
+    ILOG(kPath, "path %s -> %s", pending, host_out);
+    return 0;
+  }
   // "/.nofollow/" (XNU vfs_lookup.c lookup_check_for_resolve_prefix) strips the prefix
   // and sets CN_NOFOLLOW_ANY: any symlink encountered during traversal fails with ELOOP
   // (including the final component when follow_last is true), while calls that do not
