@@ -52,6 +52,7 @@
 #include "sandbox.h"
 #include "shm.h"
 #include "signals.h"
+#include "sysv_sem.h"
 #include "threads.h"
 #include "vm.h"
 
@@ -391,6 +392,7 @@ void finish_cleanup(int slot, int task, int32_t pid) {
     const Proc& p = g->procs[slot];
     if (p.pid != pid || (p.task_gone && !p.cleanup_pending)) return;
   }
+  sysv_sem::release(pid);
   ipc::task_destroy(task, pid);
   shm::Hold h(g->lock);
   Proc& p = g->procs[slot];
@@ -1467,6 +1469,7 @@ void on_exit(int status) {
     if (self().spawn_state.compare_exchange_strong(expected, 2, std::memory_order_release))
       shm::futex_wake_all(&self().spawn_state);
     torch::on_process_exit();
+    sysv_sem::release(self_pid());
 
     // Standalone descendants can outlive the initial process. Once it
     // leaves, each exiting parent and child participates in the same
