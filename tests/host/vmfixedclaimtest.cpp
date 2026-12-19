@@ -286,9 +286,29 @@ static void test_fault_classification() {
   check(!vm::fault_is_protection(SEGV_ACCERR, base), "nor a page once released");
 }
 
+// A claim above the nesting reservation, even one that is kept across
+// exec, must still be visible to the next reset. Exercise both paths twice
+// so a stale bound either leaving high bits set or losing counts is caught.
+static void test_exec_reservations() {
+  constexpr uint64_t lo = vm::kGuestLo + 65 * vm::kPage;
+  const uint64_t hi = vm::guest_hi() - vm::kPage;
+  const vm::Range keep{hi, hi + vm::kPage};
+  for (int i = 0; i < 2; ++i) {
+    check(vm::claim_if_free(lo, vm::kPage) && vm::claim_if_free(hi, vm::kPage),
+          "the low and high reservations are available");
+    vm::reset_keeping(&keep, 1);
+    check(vm::is_free(lo, vm::kPage) && !vm::is_free(hi, vm::kPage) && vm::mapped_bytes() == vm::kPage,
+          "exec keeps exactly the retained high page");
+    vm::reset();
+    check(vm::is_free(hi, vm::kPage) && !vm::is_free(vm::kNestingStart, vm::kPage) && !vm::mapped_bytes(),
+          "full reset frees the retained page and leaves the commpage reservation");
+  }
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   vm::reserve_all();
+  test_exec_reservations();
   test_claim_if_free_unit();
   test_fault_classification();
   test_deterministic_fixed_claim_toctou();
