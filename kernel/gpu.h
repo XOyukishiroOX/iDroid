@@ -145,6 +145,8 @@ void surface_lock(uint32_t id, bool read_only);
 // Surface `id` is gone from every process. False where the host still uses its pages, which
 // then are no other surface's.
 bool surface_gone(uint32_t id);
+// A submitted surface registration lost its reply. Has this client finished teardown?
+bool surface_client_gone(uint64_t client);
 // On a host with polling, bit i set means the pixels of ids[i] may be reused.
 // A failed exchange releases nothing. No GPU completion wait on the calling thread.
 uint32_t released_surfaces(std::span<const uint32_t> ids);

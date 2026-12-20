@@ -370,6 +370,7 @@ struct Client {
   int connections = 0;
   int calls = 0;  // in flight
   std::atomic<bool> closed{false};  // its close has begun: no call starts
+  bool drained = false;  // close_context finished, including calls already in flight
   bool has_context = false;
   uint32_t context = 0;
   uint32_t first_unit = 0, units = 0;  // its run of the GPU's addresses (RgfxContextSlots.hpp)
@@ -773,6 +774,18 @@ class Host {
             if (surfaces_.count(static_cast<uint32_t>(rq.in[i]))) ++surface_deferred_;
             else rp.out[0] |= uint64_t{1} << i;
           }
+          break;
+        }
+        case gpulink::kSurfaceClientGone: {
+          std::lock_guard<std::mutex> hold(lock_);
+          const uint64_t id = rq.in[0];
+          if (rq.scalars_in != 1 || !id || id > client_ids_) {
+            rp.result = kIOReturnBadArgument;
+            break;
+          }
+          auto it = clients_.find(id);
+          rp.scalars_out = 1;
+          if (it == clients_.end() || it->second->drained) rp.out[0] = id;
           break;
         }
         case gpulink::kSurfaceGone:
@@ -1572,6 +1585,7 @@ class Host {
     }
     if (closer) close_context(*c);
     std::lock_guard<std::mutex> hold(lock_);
+    if (closer) c->drained = true;
     if (--c->connections == 0) {
       VERBOSE("client %llu gone (%s)", (unsigned long long)c->id, c->name.c_str());
       clients_.erase(c->id);

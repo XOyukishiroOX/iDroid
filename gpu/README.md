@@ -554,7 +554,12 @@ time, and the earliest swap it may be of is reported with none, in its frame's t
   retries). With a host advertising `kSurfacePolling`, the kernel keeps the pages of
   a released IOSurface until the host confirms the last GPU block is gone. A later
   allocation or release retries busy IDs, so a Metal deallocator on the same thread
-  can run. Older hosts use the blocking `kSurfaceGone` request.
+  can run. Pending ranges stay in the shared table through the host reply and
+  page clear. A surviving process can retry after a poller dies. If a submitted
+  registration loses its reply, the kernel also requires `kSurfaceClientGone`
+  confirmation for that client before trusting absence. Older hosts use the
+  blocking `kSurfaceGone` request and cannot confirm an interrupted registration,
+  so those uncertain ranges remain reserved.
 - `adb shell kill -30 PID`: a guest process's threads, into `boot.log`
   ([docs/development.md](../docs/development.md)); the app's, as the app's user, into
   `files/ikernel.log`.

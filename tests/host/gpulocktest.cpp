@@ -63,9 +63,14 @@ uint64_t allocate(uint64_t len, uint64_t, uint64_t, bool) {
 void release(uint64_t addr, uint64_t len) { munmap(reinterpret_cast<void*>(addr), len); }
 }  // namespace vm
 namespace iosurface {
-// No surface RAM: a surface block call is refused before it reaches the host.
-bool pages_for_gpu(uint32_t, uint64_t, uint64_t, uint64_t*, uint64_t*) { return false; }
-void unhold(uint32_t) {}
+std::atomic<uint64_t> unconfirmed{0};
+bool pages_for_gpu(uint32_t id, uint64_t, uint64_t, uint64_t* at, uint64_t* bytes) {
+  *at = *bytes = 16384;
+  return id == 11;
+}
+void registration_done(uint32_t id, uint64_t client) {
+  if (id == 11) unconfirmed = client;
+}
 }  // namespace iosurface
 namespace shm {
 void* alloc(size_t n) { return calloc(1, n); }
@@ -139,6 +144,7 @@ struct MockHost {
   int region_fd = -1;
   std::string name;
   std::atomic<bool> open_seen{false};
+  std::atomic<bool> registering{false}, complete{false}, drained{false};
   std::atomic<bool> stop{false};
   std::thread thread;
   std::vector<std::thread> workers;
@@ -194,6 +200,22 @@ struct MockHost {
           rp.out[0] = 5;  // invalid for a one-surface call
           if (rq.scalars_in == 3 && rq.in[1] != 17) rp.result = -1;
           if (rq.in[0] == 99) rp.scalars_out = 0;
+          break;
+        case gpulink::kMethod:
+          if (rq.selector == 0x109 && rq.scalars_in == 8 && rq.in[4] == 11) {
+            registering = true;
+            const auto deadline = now_ms() + 3000;
+            while (!complete && !stop && now_ms() < deadline) usleep(1000);
+            drained = true;
+          }
+          break;
+        case gpulink::kSurfaceClientGone:
+          rp.scalars_out = 1;
+          if (rq.in[0] == 1 && drained) rp.out[0] = 1;
+          if (rq.in[0] == 3) {
+            rp.out[0] = 3;
+            rp.scalars_out = 0;
+          }
           break;
         case gpulink::kOpen: {
           open_seen.store(true, std::memory_order_release);
@@ -286,6 +308,28 @@ int main() {
   check(gpu::released_surfaces(ids) == 5, "the surface poll preserves the order of the request");
   check(!gpu::released_surfaces({ids, 1}) && !gpu::released_surfaces(bad),
         "an invalid release mask or missing scalar cannot free pixels");
+  // Hold the request before the mock worker registers the block. A separate
+  // poll can already see it as absent, but the lost reply must retain a pin.
+  check(gpu::open(gpu::kBundleClient) == 0, "reopen for delayed registration");
+  std::thread registering([&] {
+    const uint64_t in[] = {0x4000, 16384, 16384, 1, 11, 1};
+    std::vector<uint64_t> out(5);
+    std::vector<uint8_t> bytes;
+    call_result = gpu::method(gpu::kBundleClient, 0x109, in, "", 0, out, bytes);
+  });
+  const auto started = now_ms();
+  while (!host.registering && now_ms() - started < 2000) usleep(1000);
+  check(host.registering, "the host received the surface registration");
+  gpu::close(gpu::kBundleClient);
+  registering.join();
+  check(call_result == static_cast<int32_t>(0xe00002eb) && iosurface::unconfirmed == 1 &&
+            (gpu::released_surfaces(ids) & 1) && !gpu::surface_client_gone(1),
+        "a close during registration pins the old client despite a premature absence");
+  host.complete = true;
+  const auto finishing = now_ms();
+  while (!host.drained && now_ms() - finishing < 2000) usleep(1000);
+  check(gpu::surface_client_gone(1) && !gpu::surface_client_gone(2) && !gpu::surface_client_gone(3),
+        "only the drained client releases its registration pin");
   gpu::reset_after_fork();  // close cached idle plain connection
   host.stop.store(true, std::memory_order_release);
   host.thread.join();

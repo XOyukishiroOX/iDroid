@@ -8,10 +8,12 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -51,6 +53,13 @@ constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18,
 // asked to work on the surface in place, so its CPU locks go to the GPU's host.
 constexpr uint64_t kStOnGpu = kStatePage - 8;
 
+// Allocated only if a submitted registration loses its reply. Several
+// processes can register the same surface on different clients.
+struct Registration {
+  uint64_t client;
+  Registration* next;
+};
+
 struct Surface {
   bool used;
   uint32_t id;
@@ -63,6 +72,8 @@ struct Surface {
   bool dying;
   bool on_gpu;  // the GPU was asked to work on it in place
   uint64_t ram_at, ram_len;
+  Registration* unconfirmed = nullptr;
+  uint64_t poller = 0;  // host pid:tid, zero while unclaimed
 };
 
 constexpr size_t kKvLockStripes = 64;
@@ -80,11 +91,11 @@ struct Table {
   shm::Lock lock;
   uint32_t next_id;
   Surface s[kMaxSurfaces];
-  // FIFO of slots whose last CPU reference is gone but which a GPU block
-  // still names. The lock protects the queue. The count is also a cheap hint.
+  // Keep each slot listed until after its pages are cleared, even while
+  // another process owns the poll. Scan the bits in round-robin order.
   std::atomic<uint32_t> pending;
-  uint32_t head;
-  uint16_t slots[kMaxSurfaces];
+  uint32_t cursor;
+  uint64_t retiring[kMaxSurfaces / 64];
   KvStripe kv_locks[kKvLockStripes];
 };
 
@@ -743,56 +754,117 @@ bool clear_ram(int fd, const Surface& s) {
   return rc == 0;
 }
 
+// Under g->lock, after marking the slot free. If interrupted between the
+// two, the next scan drops the obsolete bit without touching any pages.
+void unlist(size_t slot) {
+  g->retiring[slot / 64] &= ~(uint64_t{1} << (slot % 64));
+  g->pending.fetch_sub(1, std::memory_order_relaxed);
+}
+
 // A Metal buffer can outlive the IOSurface reference that made it. Waiting here
 // can block the very thread that has to run the buffer's deallocator. Ask once
 // about this surface and a batch of older ones, then let later drops and creates
 // retry. A dying slot is invisible to lookup but still occupied for ram_room.
-// One caller owns each slot, from dequeue through hole punch to final release.
-void retire_surfaces(int fd, Surface* first = nullptr) {
+void retire_surfaces(int fd, bool polling) {
   shm::QuiesceGuard quiesce;
-  static_assert(gpulink::kScalars <= 32 && kMaxSurfaces <= UINT16_MAX);
+  static_assert(gpulink::kScalars <= 32 && kMaxSurfaces % 64 == 0);
   Surface* batch[gpulink::kScalars];
-  uint32_t ids[gpulink::kScalars];
+  const uint64_t me = (uint64_t(getpid()) << 32) | uint32_t(gettid());
+  const size_t limit = polling ? gpulink::kScalars : 1;
   uint32_t n = 0;
-  if (first) batch[n++] = first;
-  if (g->pending.load(std::memory_order_relaxed)) {
+  {
     shm::Hold h(g->lock);
     uint32_t left = g->pending.load(std::memory_order_relaxed);
-    while (left && n < gpulink::kScalars) {
-      batch[n++] = &g->s[g->slots[g->head]];
-      g->head = (g->head + 1) % kMaxSurfaces;
-      --left;
-    }
-    g->pending.store(left, std::memory_order_relaxed);
+    auto claim = [&](uint32_t begin, uint32_t end) {
+      for (uint32_t i = begin; i < end && left && n < limit;) {
+        const uint64_t bits = g->retiring[i / 64] >> (i % 64);
+        if (!bits) {
+          i += 64 - i % 64;
+          continue;
+        }
+        i += std::countr_zero(bits);
+        if (i >= end) break;
+        --left;
+        Surface& s = g->s[i++];
+        if (!s.used || !s.dying) {
+          unlist(i - 1);
+          continue;
+        }
+        // A timeout is not evidence the owner stopped touching the pages.
+        // Only steal the claim after the kernel confirms the thread is gone.
+        if (s.poller && (syscall(SYS_tgkill, s.poller >> 32, uint32_t(s.poller), 0) == 0 ||
+                         errno != ESRCH)) continue;
+        s.poller = me;
+        batch[n++] = &s;
+        g->cursor = i % kMaxSurfaces;
+      }
+    };
+    const auto start = g->cursor;
+    claim(start, kMaxSurfaces);
+    claim(0, start);
   }
   if (!n) return;
-  for (uint32_t i = 0; i < n; ++i) ids[i] = batch[i]->id;
-  uint32_t ready = gpu::released_surfaces({ids, n});
+  uint32_t ids[gpulink::kScalars], indices[gpulink::kScalars];
+  uint32_t count = 0, ready = 0;
   for (uint32_t i = 0; i < n; ++i) {
-    if ((ready & (1u << i)) && !clear_ram(fd, *batch[i])) ready &= ~(1u << i);
+    const Surface& s = *batch[i];
+    Registration* pin = s.unconfirmed;
+    while (pin && gpu::surface_client_gone(pin->client)) pin = pin->next;
+    if (pin) continue;
+    if (!s.on_gpu || (!polling && gpu::surface_gone(s.id))) ready |= 1u << i;
+    else if (polling) {
+      indices[count] = i;
+      ids[count++] = s.id;
+    }
   }
-  shm::Hold h(g->lock);
-  uint32_t pending = g->pending.load(std::memory_order_relaxed);
-  for (uint32_t i = 0; i < n; ++i) {
-    Surface* s = batch[i];
-    if (ready & (1u << i)) s->used = false;
-    else g->slots[(g->head + pending++) % kMaxSurfaces] = static_cast<uint16_t>(s - g->s);
+  if (count) {
+    const uint32_t released = gpu::released_surfaces({ids, count});
+    for (uint32_t i = 0; i < count; ++i)
+      if (released & (1u << i)) ready |= 1u << indices[i];
   }
-  g->pending.store(pending, std::memory_order_relaxed);
+  uint32_t cleared = 0;
+  for (uint32_t i = 0; i < n; ++i)
+    if ((ready & (1u << i)) && clear_ram(fd, *batch[i])) cleared |= 1u << i;
+  Registration* finished[gpulink::kScalars]{};
+  {
+    shm::Hold h(g->lock);
+    for (uint32_t i = 0; i < n; ++i) {
+      Surface& s = *batch[i];
+      s.poller = 0;
+      if (ready & (1u << i)) {
+        finished[i] = s.unconfirmed;
+        s.unconfirmed = nullptr;
+        s.on_gpu = false;
+      }
+      if (!(cleared & (1u << i))) continue;
+      s.used = false;
+      unlist(&s - g->s);
+    }
+  }
+  for (auto* pin : finished) {
+    while (pin) {
+      auto* next = pin->next;
+      shm::free(pin);
+      pin = next;
+    }
+  }
 }
 
 void drop_global(uint32_t id) {
-  Surface* retiring = nullptr;
-  bool gone = false, in_ram = false, on_gpu = false;
+  bool gone = false, in_ram = false;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
     if (s && --s->refs <= 0) {
       gone = true;
-      in_ram = s->in_ram, on_gpu = s->on_gpu;
+      in_ram = s->in_ram;
       if (in_ram) {
-        s->dying = true;  // its part of the surface RAM stays its own for now
-        retiring = s;
+        // Publish before trying to open the backing fd. The last port can
+        // be dropped by a process without any local mapping or spare fd.
+        s->dying = true;
+        const size_t slot = s - g->s;
+        g->retiring[slot / 64] |= uint64_t{1} << (slot % 64);
+        g->pending.fetch_add(1, std::memory_order_relaxed);
       } else s->used = false;
     }
   }
@@ -811,20 +883,7 @@ void drop_global(uint32_t id) {
   int fd = -1;
   uint64_t ram_size = 0;
   bool polling = false;
-  if (!gpu::surface_ram(&fd, &ram_size, &polling)) return;
-  if (on_gpu && polling) {
-    retire_surfaces(fd, retiring);
-    return;
-  }
-  // Legacy hosts only acknowledge a single blocking release.
-  if (on_gpu && !gpu::surface_gone(id)) {
-    logf("ikernel: IOSurface %u is gone and the GPU's host still uses its pixels: their %llu bytes stay unused",
-         id, (unsigned long long)retiring->ram_len);
-    return;
-  }
-  if (!clear_ram(fd, *retiring)) return;
-  shm::Hold h(g->lock);
-  retiring->used = false;
+  if (gpu::surface_ram(&fd, &ram_size, &polling)) retire_surfaces(fd, polling);
 }
 
 // The create/lookup reply ("lock result"): 0x88 bytes, then one 0x98-byte record per
@@ -1301,7 +1360,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       const uint64_t ram_len = kStatePage + p.alloc_size;
       bool polling = false;
       bool in_ram = gpu::surface_ram(&ram_fd, &ram_size, &polling);
-      if (in_ram && polling && g->pending.load(std::memory_order_relaxed)) retire_surfaces(ram_fd);
+      if (in_ram && g->pending.load(std::memory_order_relaxed)) retire_surfaces(ram_fd, polling);
       {
         shm::Hold h(g->lock);
         in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
@@ -1604,6 +1663,22 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
     return true;
   }
   return false;
+}
+
+void registration_done(uint32_t id, uint64_t client) {
+  if (client) {
+    auto* pin = shm::make<Registration>();
+    {
+      shm::Hold h(g->lock);
+      if (Surface* s = find(id)) {
+        *pin = {client, s->unconfirmed};
+        s->unconfirmed = pin;
+        pin = nullptr;
+      }
+    }
+    if (pin) shm::free(pin);
+  }
+  unhold(id);
 }
 
 void cpu_reads(uint32_t id) {

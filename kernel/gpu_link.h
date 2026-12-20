@@ -129,6 +129,10 @@ enum Op : uint32_t {
   // guest reference. Bit i in out[0] means no block still names in[i]'s pages. Neither
   // the guest nor the host waits for other blocks to go away. Of no client.
   kSurfacePoll = 18,
+  // After an interrupted surface registration, in[0] is the client that
+  // submitted it. Echo its id only after teardown has finished. A surface
+  // poll on another connection is insufficient while that call can still run.
+  kSurfaceClientGone = 19,
 };
 inline constexpr unsigned kSurfacePolling = 1u;
 inline constexpr unsigned kTimeline = 1u, kTransit = 2u;
