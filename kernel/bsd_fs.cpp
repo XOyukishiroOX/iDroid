@@ -584,6 +584,13 @@ constexpr uint32_t kCmnExtKnown = kCmnExtRelPath | kCmnExtLinkId | kCmnExtNoFirm
                                   kCmnExtRealDev | kCmnExtRealFsid;
 constexpr uint32_t kCmnExtValidMask = 0x1FFC, kForkValidMask = 0x3;
 
+// Only sealed macOS directories can use the open handle directly. Mutable
+// paths keep the ordinary walk, including guest symlink and mount rules.
+struct BulkDirectory {
+  int sealed_fd;
+  uint64_t ino = 0;
+};
+
 // The caller holds the inode stripe. Older Data trees may already have
 // UF_TRACKED set without an ID. Allocate once, even on the first lookup.
 int document_flags(int fd, uint32_t* flags, uint32_t* id, bool finish = false, bool* readable = nullptr) {
@@ -595,13 +602,6 @@ int document_flags(int fd, uint32_t* flags, uint32_t* id, bool finish = false, b
   if (int e = d::read_guest_flags(nullptr, fd, true, flags, id)) return e;
   return *id ? 0 : d::EIO_;
 }
-
-// Only sealed macOS directories can use the open handle directly. Mutable
-// paths keep the ordinary walk, including guest symlink and mount rules.
-struct BulkDirectory {
-  int sealed_fd;
-  uint64_t ino = 0;
-};
 
 Sys do_getattrlist(const char* host_path, const char* guest_path, const void* alist, uint64_t buf,
                    uint64_t size, uint64_t options, int fd = -1, bool dir_only = false,
