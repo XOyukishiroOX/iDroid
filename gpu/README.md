@@ -558,8 +558,9 @@ time, and the earliest swap it may be of is reported with none, in its frame's t
   page clear. A surviving process can retry after a poller dies. If a submitted
   registration loses its reply, the kernel also requires `kSurfaceClientGone`
   confirmation for that client before trusting absence. Older hosts use the
-  blocking `kSurfaceGone` request and cannot confirm an interrupted registration,
-  so those uncertain ranges remain reserved.
+  blocking `kSurfaceGone` request only on the final release of that GPU surface.
+  A timeout or an interrupted registration leaves the range reserved on those
+  hosts, without retrying a blocking wait on later allocations.
 - `adb shell kill -30 PID`: a guest process's threads, into `boot.log`
   ([docs/development.md](../docs/development.md)); the app's, as the app's user, into
   `files/ikernel.log`.

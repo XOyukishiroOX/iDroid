@@ -124,7 +124,13 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   *size = g_ram_size;
   return true;
 }
-bool surface_gone(uint32_t) { return true; }
+uint32_t g_legacy_busy = 0;
+std::atomic<unsigned> g_legacy_timeouts{0};
+bool surface_gone(uint32_t id) {
+  if (id != g_legacy_busy) return true;
+  ++g_legacy_timeouts;
+  return false;
+}
 uint64_t g_drained = 0;
 bool surface_client_gone(uint64_t client) { return client == g_drained; }
 int g_hold_reply = -1;
@@ -1797,7 +1803,7 @@ int main() {
         // A buffer deallocator can run after the final CPU release. The
         // first range must stay reserved until the host acknowledges it.
         gpu::g_polling = true;
-        auto make = [&](uint64_t* at) -> uint32_t {
+        auto make = [&](uint64_t* at, bool gpu_backed = true) -> uint32_t {
           std::vector<uint8_t> made;
           if (iosurface::method(0, {}, "", &p, out, made) || made.size() < 0x28) return 0;
           uint64_t pixels, length, pages;
@@ -1805,6 +1811,7 @@ int main() {
           memcpy(&pixels, made.data(), 8);
           memcpy(&id, made.data() + 0x18, 4);
           memcpy(&length, made.data() + 0x20, 8);
+          if (!gpu_backed) return iosurface::ram_pixels(id, pixels, 1, at) ? id : 0;
           if (!iosurface::pages_for_gpu(id, pixels, length, at, &pages)) return 0;
           const uint64_t rel[6] = {id};
           if (iosurface::trap(5, rel)) return 0;
@@ -1960,6 +1967,24 @@ int main() {
         check(last && freed == a && pread(ram_fd, &got, 1, freed) == 1 && !got,
               "a writable fd retries the CPU-only clear before reuse");
         if (last) iosurface::unhold(last);
+
+        first = make(&a);
+        gpu::g_legacy_busy = first;
+        iosurface::unhold(first);
+        bool kept = first && gpu::g_legacy_timeouts == 1;
+        for (int i = 0; i < 4; ++i) {
+          second = make(&b, i % 2 != 0);
+          if (!second || b == a) kept = false;
+          if (second) iosurface::unhold(second);
+        }
+        check(kept && gpu::g_legacy_timeouts == 1,
+              "no further legacy waits on creates or unrelated CPU and GPU drops");
+        gpu::g_legacy_busy = 0;
+        gpu::g_polling = true;
+        last = make(&freed);
+        check(last && freed == a, "a capable host can later confirm the legacy timeout");
+        if (last) iosurface::unhold(last);
+        gpu::g_polling = false;
         gpu::g_ram_fd = -1;
         gpu::g_ram_size = 0;
         close(ram_fd);
