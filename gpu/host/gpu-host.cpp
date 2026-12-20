@@ -1748,13 +1748,14 @@ class Host {
 
   struct BlockDeadline {
     std::chrono::steady_clock::time_point until{};
-    uint64_t through = 0;  // don't keep extending a wait as later frees arrive
+    uint64_t through = UINT64_MAX;  // fixed at the first wait, before releasing blocks_lock_
   };
 
-  // Would the caller's earlier frees have made this allocation possible?
+  // Where would the caller's earlier frees offer a first fit?
   // Expand each such block into the free spans on either side, then merge
   // the at most eight intervals. No page is actually handed out here.
-  bool pending_fit(const Client& caller, uint64_t through, uint64_t bytes, uint64_t align) const {
+  std::optional<uint64_t> pending_fit(const Client& caller, uint64_t through,
+                                      uint64_t bytes, uint64_t align) const {
     std::array<std::pair<uint64_t, uint64_t>, kReturnSlots> spans;
     size_t n = 0;
     for (size_t i = 0; i < returns_count_; ++i) {
@@ -1775,9 +1776,9 @@ class Host {
       const auto [lo, hi] = spans[i];
       if (!i || lo > end) at = (lo + align - 1) & ~(align - 1);
       end = std::max(end, hi);
-      if (at <= end && end - at >= bytes) return true;
+      if (at <= end && end - at >= bytes) return at;
     }
-    return false;
+    return std::nullopt;
   }
 
   // Unrelated GPU work may need the allocating thread to progress. Give it
@@ -1790,6 +1791,7 @@ class Host {
     const auto now = std::chrono::steady_clock::now();
     if (deadline.until == std::chrono::steady_clock::time_point{}) {
       deadline.until = now + interval;
+      deadline.through = 0;
       for (size_t i = 0; i < returns_count_; ++i)
         deadline.through = std::max(deadline.through, returns_[i].seqno);
     }
@@ -1800,10 +1802,18 @@ class Host {
     return true;
   }
 
-  bool take_block(uint64_t bytes, uint64_t align, uint64_t* offset) {
+  bool take_block(uint64_t bytes, uint64_t align, uint64_t* offset,
+                  const Client* caller = nullptr, uint64_t through = UINT64_MAX) {
     for (auto it = free_.begin(); it != free_.end(); ++it) {
       const uint64_t at = (it->first + align - 1) & ~(align - 1);
       if (at < it->first || at - it->first > it->second || it->second - (at - it->first) < bytes) continue;
+      // Taking a later fit now can permanently split the span a subsequent
+      // larger allocation needs. Retry after the earlier release completes,
+      // before changing free_. An earlier or equally good free fit can proceed.
+      if (caller && returns_count_) {
+        auto earlier = pending_fit(*caller, through, bytes, align);
+        if (earlier && *earlier < at) return false;
+      }
       const uint64_t lo = it->first, len = it->second;
       free_.erase(it);
       if (at > lo) free_[lo] = at - lo;
@@ -2052,7 +2062,7 @@ class Host {
             {
               std::lock_guard<std::mutex> hold(lock_);
               if (!c.has_context) return kIOReturnBadArgument;
-              if (take_block(bytes, align, &offset)) {
+              if (take_block(bytes, align, &offset, &c, deadline.through)) {
                 c.blocks[offset] = bytes;
                 break;
               }
@@ -3283,7 +3293,7 @@ class Host {
           std::lock(hold, blocks);
           if (surfaces_.count(surface)) continue;
         }
-        if (take_block(kSurfaceTaken, kPage, &offset)) break;
+        if (take_block(kSurfaceTaken, kPage, &offset, &c, deadline.through)) break;
         hold.unlock();
         if (!wait_for_blocks(blocks, deadline, &c, kSurfaceTaken, kPage)) return kIOReturnNoResources;
         blocks.unlock();

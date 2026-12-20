@@ -24,6 +24,7 @@ HARNESS = r'''
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -91,11 +92,49 @@ void delayed_coalescing() {
   });
   uint64_t offset = 0;
   Host::BlockDeadline deadline;
-  while (!h.take_block(16 * block, 16384, &offset))
+  while (!h.take_block(16 * block, 16384, &offset, &c, deadline.through))
     assert(h.wait_for_blocks(lock, deadline, &c, 16 * block, 16384));
   lock.unlock();
   device.join();
   assert(offset == 25 * block && h.cleared == offset && !c.calls);
+}
+
+void first_fit_order() {
+  Host h;
+  Client c, other;
+  h.free_[26 * block] = 16 * block;
+  h.return_block(c, {25 * block, block}, false);
+  assert(c.calls == 1);
+  uint64_t offset = 0;
+  // A free span at 104 MiB fits either request, but taking its first 4 MiB
+  // would leave two holes too small for the next 64 MiB request.
+  assert(!h.take_block(block, 16384, &offset, &c));
+  assert(h.free_.at(26 * block) == 16 * block);
+  std::unique_lock<std::mutex> lock(h.blocks_lock_);
+  std::thread device([&] {
+    h.finish_return(h.returns_[0]);
+    std::lock_guard<std::mutex> blocks(h.blocks_lock_);
+    std::lock_guard<std::mutex> hold(h.lock_);
+    h.pop_return(0);
+  });
+  Host::BlockDeadline deadline;
+  while (!h.take_block(block, 16384, &offset, &c, deadline.through))
+    assert(h.wait_for_blocks(lock, deadline, &c, block, 16384));
+  assert(offset == 25 * block);
+  deadline = {};
+  while (!h.take_block(16 * block, 16384, &offset, &c, deadline.through))
+    assert(h.wait_for_blocks(lock, deadline, &c, 16 * block, 16384));
+  assert(offset == 26 * block);
+  lock.unlock();
+  device.join();
+
+  // No wait for a better immediate fit, an aligned tie, or another owner.
+  h.free_[block] = block;
+  h.free_[26 * block] = 16 * block;
+  h.return_block(c, {25 * block, block}, false);
+  assert(h.take_block(block, 16384, &offset, &c) && offset == block);
+  assert(h.take_block(block, 2 * block, &offset, &c) && offset == 26 * block);
+  assert(h.take_block(block, 16384, &offset, &other) && offset == 27 * block);
 }
 
 void closing_client() {
@@ -119,6 +158,7 @@ void closing_client() {
 
 int main() {
   delayed_coalescing();
+  first_fit_order();
   closing_client();
   Host h;
   Client c;
