@@ -1689,9 +1689,13 @@ class Host {
       const BlockReturn block = returns_[returns_head_];
       hold.unlock();
       finish_return(block);
+      // An allocator can wake on reclamation before the queue drains, or see
+      // no reclamation at all on a failed reply. Publish the last dequeue
+      // under its wait mutex too. The order is blocks_lock_ before lock_.
+      std::lock_guard<std::mutex> blocks(blocks_lock_);
       hold.lock();
       returns_head_ = (returns_head_ + 1) % returns_.size();
-      --returns_count_;
+      if (--returns_count_ == 0) blocks_changed_.notify_all();
       if (--block.owner->calls == 0 && block.owner->closed) block.owner->wakes_changed.notify_all();
     }
   }
@@ -1701,12 +1705,19 @@ class Host {
   // Allow a failed allocation to see pages just handed back. Only zeroing is guaranteed to
   // finish independently. A GPU reply might need the allocating client to make progress.
   using BlockDeadline = std::chrono::steady_clock::time_point;
-  bool more_blocks_coming(BlockDeadline& deadline) const {
-    if (reclaiming_) return true;
-    if (!returns_count_.load(std::memory_order_relaxed)) return false;
-    const auto now = std::chrono::steady_clock::now();
-    if (deadline == BlockDeadline{}) deadline = now + std::chrono::milliseconds(200);
-    return now < deadline;
+  bool wait_for_blocks(std::unique_lock<std::mutex>& blocks, BlockDeadline& deadline) {
+    constexpr auto interval = std::chrono::milliseconds(200);
+    if (reclaiming_) {
+      blocks_changed_.wait_for(blocks, interval);
+    } else {
+      if (!returns_count_.load(std::memory_order_relaxed)) return false;
+      const auto now = std::chrono::steady_clock::now();
+      if (deadline == BlockDeadline{}) deadline = now + interval;
+      if (now >= deadline) return false;
+      // Unusable ranges and unrelated notifications do not renew the budget.
+      blocks_changed_.wait_until(blocks, deadline);
+    }
+    return true;
   }
 
   bool take_block(uint64_t bytes, uint64_t align, uint64_t* offset) {
@@ -1966,7 +1977,7 @@ class Host {
                 break;
               }
             }
-            if (!more_blocks_coming(deadline)) {
+            if (!wait_for_blocks(blocks, deadline)) {
               // Preserve the first failure and count retries. Never write the log while other
               // clients are waiting for this allocator (including the thread returning memory).
               const uint64_t misses = ++c.block_misses;
@@ -1985,7 +1996,6 @@ class Host {
               }
               return kIOReturnNoMemory;
             }
-            blocks_changed_.wait_for(blocks, std::chrono::milliseconds(200));
             blocks.unlock();
             const bool is_gone = gone();
             blocks.lock();
@@ -3194,9 +3204,8 @@ class Host {
           if (surfaces_.count(surface)) continue;
         }
         if (take_block(kSurfaceTaken, kPage, &offset)) break;
-        if (!more_blocks_coming(deadline)) return kIOReturnNoResources;
         hold.unlock();
-        blocks_changed_.wait_for(blocks, std::chrono::milliseconds(200));
+        if (!wait_for_blocks(blocks, deadline)) return kIOReturnNoResources;
         blocks.unlock();
         if (gone()) return kIOReturnAborted;
         hold.lock();
@@ -3545,11 +3554,10 @@ class Host {
     {
       std::unique_lock<std::mutex> blocks(blocks_lock_);
       while (!take_block(kDisplayBlock, kPage, &offset)) {
-        if (!more_blocks_coming(deadline)) {
+        if (!wait_for_blocks(blocks, deadline)) {
           say("the display: no room for its queue's rings");
           return false;
         }
-        blocks_changed_.wait_for(blocks, std::chrono::milliseconds(200));
       }
     }
     {
