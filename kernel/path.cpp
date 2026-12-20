@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <mutex>
 #include <fcntl.h>
 #if __has_include(<linux/openat2.h>)
 #include <linux/openat2.h>
@@ -22,6 +23,7 @@
 
 #include "darwin.h"
 #include "log.h"
+#include "open_guard.h"
 
 namespace idroid::path {
 namespace {
@@ -196,6 +198,11 @@ static bool direct_lookup(const char* path, size_t n, bool follow_last, char* ho
   // O_PATH | O_NOFOLLOW may pin a final symlink itself, never its target.
   if (!follow_last) how.flags |= O_NOFOLLOW;
   how.resolve = RESOLVE_NO_SYMLINKS;
+  // change_fd and fork may neither replace nor inherit the temporary
+  // descriptor. Never wait here: the caller can already hold a lock that
+  // fork takes after the open guard. The walker needs no descriptor.
+  std::unique_lock guard(trap::g_open_lock, std::try_to_lock);
+  if (!guard || trap::g_execing) return false;
   int fd = static_cast<int>(syscall(SYS_openat2, AT_FDCWD, host, &how, sizeof how));
   if (fd < 0) return false;
   if (follow_last && st_out && have_st) *have_st = fstat(fd, st_out) == 0;
@@ -381,7 +388,8 @@ int chdir_fd(int fd, bool thread) {
   if (int e = fd_guest_path(fd, guest, sealed)) return e;
   if (!sealed[0]) return chdir(guest, thread);
   struct stat st;
-  if (fstat(fd, &st) != 0) return darwin::err(errno);
+  // The caller can replace fd after the path read. Check that same sealed path.
+  if (stat(sealed, &st) != 0) return darwin::err(errno);
   return set_cwd(guest, st, thread);
 }
 

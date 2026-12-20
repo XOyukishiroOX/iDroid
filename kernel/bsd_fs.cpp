@@ -584,11 +584,11 @@ constexpr uint32_t kCmnExtKnown = kCmnExtRelPath | kCmnExtLinkId | kCmnExtNoFirm
                                   kCmnExtRealDev | kCmnExtRealFsid;
 constexpr uint32_t kCmnExtValidMask = 0x1FFC, kForkValidMask = 0x3;
 
-// Only sealed macOS directories can use the open handle directly. Mutable
-// paths keep the ordinary walk, including guest symlink and mount rules.
+// Keep metadata tied to the resolved parent even if the caller replaces
+// its directory descriptor after getdents. Only sealed parents can cache it.
 struct BulkDirectory {
   const uint32_t* attrs;  // checked once before the first directory read
-  int sealed_fd;
+  const char* sealed_parent;
   uint64_t ino = 0;
 };
 
@@ -636,7 +636,6 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   name = name && name[1] ? name + 1 : guest_path;
   int r;
   if (fd >= 0) r = fstat(fd, &st);
-  else if (bulk && bulk->sealed_fd >= 0) r = fstatat(bulk->sealed_fd, name, &st, AT_SYMLINK_NOFOLLOW);
   else r = nofollow ? lstat(host_path, &st) : stat(host_path, &st);
   if (r != 0) return Sys::fail(d::err(errno));
   if (dir_only && !S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
@@ -728,10 +727,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         pg[plen] = 0;
         if (strcmp(pg, mnt.on) == 0) {
           parent_ino = 2;
-        } else if (bulk && bulk->sealed_fd >= 0) {
+        } else if (bulk && bulk->sealed_parent) {
           if (!bulk->ino) {
             struct stat pst;
-            if (fstat(bulk->sealed_fd, &pst) == 0) bulk->ino = pst.st_ino;
+            if (stat(bulk->sealed_parent, &pst) == 0) bulk->ino = pst.st_ino;
           }
           if (bulk->ino) {
             parent_ino = bulk->ino;
@@ -2990,7 +2989,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const bool sealed = dir_host[0] != 0;
       if (!sealed && (e = path::resolve(dir_guest, true, dir_host))) { *out = Sys::fail(e); return true; }
       char ch[path::kMax], cg[path::kMax];
-      BulkDirectory bulk{al, sealed ? dfd : -1};
+      BulkDirectory bulk{al, sealed ? dir_host : nullptr};
       const size_t hlen = strlen(dir_host);
       const size_t glen = (dir_guest[0] == '/' && dir_guest[1] == '\0') ? 0 : strlen(dir_guest);
       if (hlen + 1 < sizeof ch) {

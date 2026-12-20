@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "../../kernel/darwin.h"
+#include "../../kernel/open_guard.h"
 #include "../../kernel/path.h"
 
 namespace idroid {
@@ -41,6 +42,60 @@ void logf(const char* fmt, ...) {
 using namespace idroid;
 
 static int failures;
+
+// Like openlock's probe_race, target the next free descriptor. Both
+// change_fd on an empty slot and open_before_fork take this guard. At
+// that point a temporary lookup fd must never be visible to either.
+static void lookup_race(const char* name, const struct stat& expected) {
+  const int source = open("/dev/null", O_RDONLY);
+  const int slot = dup(source);
+  if (slot < 0 || close(slot)) {
+    if (source >= 0) close(source);
+    ++failures;
+    return;
+  }
+  auto check = [&] {
+    char host[path::kMax];
+    struct stat st{};
+    bool have = false;
+    return !path::resolve_stat(name, true, host, &st, &have) && have &&
+           st.st_dev == expected.st_dev && st.st_ino == expected.st_ino;
+  };
+  {
+    Hold guard(trap::g_open_lock);
+    if (!check()) ++failures;  // fallback must also work with the guard held
+  }
+  std::atomic<bool> started{false}, stop{false};
+  bool lookup_ok = true, slot_ok = true;
+  std::thread reader([&] {
+    do {
+      if (!check()) lookup_ok = false;
+      started = true;
+    } while (!stop);
+  });
+  while (!started) std::this_thread::yield();
+  for (int i = 0; i < 1024; ++i) {
+    {
+      Hold guard(trap::g_open_lock);
+      if (fcntl(slot, F_GETFD) >= 0 || errno != EBADF || dup2(source, slot) != slot) {
+        slot_ok = false;
+        break;
+      }
+    }
+    struct stat st{};
+    if (fstat(slot, &st) || !S_ISCHR(st.st_mode) || close(slot)) {
+      slot_ok = false;
+      break;
+    }
+  }
+  stop = true;
+  reader.join();
+  close(source);
+  if (!lookup_ok || !slot_ok) {
+    fprintf(stderr, "FAIL direct lookup racing descriptor replacement\n");
+    ++failures;
+  }
+}
 
 // Resolves path; it has to fail with want (0: succeed), into host_want when given.
 static void expect(const char* path, int want, const char* host_want = nullptr, bool follow = true,
@@ -237,6 +292,7 @@ int main() {
       fprintf(stderr, "FAIL mutable path spelling or metadata\n");
       ++failures;
     }
+    if (path::g_direct_lookup) lookup_race(file, expected);
     expect("/Users/app//cache/./.file", 0, p);
     expect("/Users/app/cache/../cache/.file", 0, p);
     expect("/Users/app/cache/.file/..", darwin::ENOTDIR_);

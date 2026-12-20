@@ -65,6 +65,7 @@
 #include "log.h"
 #include "lock.h"
 #include "memobj.h"
+#include "open_guard.h"
 #include "path.h"
 #include "rlimit.h"
 #include "sandbox.h"
@@ -381,9 +382,7 @@ Sys open_microphone(int dflags, bool demand) {
 }
 
 // Guard private reply sockets and video fences across guest fork, close, dup and exec.
-Lock g_open_lock;
 std::vector<int> g_pending_opens;
-bool g_execing;
 unsigned g_opening;
 
 struct LockedOpen {
