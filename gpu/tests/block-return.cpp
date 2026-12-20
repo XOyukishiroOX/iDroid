@@ -140,8 +140,17 @@ static void exercise(unsigned worker) {
       }
     }
     close(region);
-    close(turn % 2 ? fd : other);
-    close(turn % 2 ? other : fd);
+    // The host closes its socket after detach. Observe both EOFs before
+    // counting a close, including the final iteration with no later Open.
+    const int first = turn % 2 ? fd : other;
+    const int second = turn % 2 ? other : fd;
+    assert(shutdown(first, SHUT_WR) == 0);
+    assert(shutdown(second, SHUT_WR) == 0);
+    char byte;
+    assert(recv(first, &byte, 1, 0) == 0);
+    assert(recv(second, &byte, 1, 0) == 0);
+    close(first);
+    close(second);
     ++closed;
   }
 }

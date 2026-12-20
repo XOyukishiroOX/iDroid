@@ -1101,6 +1101,7 @@ class Host {
                   it->second.reply = std::move(msg.bytes);
                   it->second.done = true;
                   it->second.changed.notify_one();
+                  if (it->second.sent_type == RGFX_CMD_BLOCK_RELEASE) returns_changed_.notify_one();
                 }
                 continue;
               }
@@ -1644,6 +1645,20 @@ class Host {
     uint64_t seqno, offset, bytes;
   };
 
+  static constexpr uint64_t kDeferredBlock = 4 * 1024 * 1024;
+
+  // Under blocks_lock_. Keep the synchronous Free guarantee under pressure:
+  // the next Alloc can need these exact pages, even if the reply takes longer
+  // than the budget for waiting on unrelated releases. Use the last free span
+  // as a cheap sufficient test, leaving room for a full batch and alignment.
+  // The offset's low bit is at least as large as the original alignment.
+  bool room_to_defer(uint64_t offset) const {
+    if (free_.empty() || !offset) return false;
+    const uint64_t align = offset & -offset;
+    const uint64_t spare = free_.rbegin()->second;
+    return spare >= align - 1 && spare - (align - 1) >= returns_.size() * kDeferredBlock;
+  }
+
   void finish_return(const BlockReturn& block) {
     std::vector<uint8_t> reply;
     bool asked = false;
@@ -1665,13 +1680,15 @@ class Host {
     {
       std::lock_guard<std::mutex> posting(post_lock_);
       block.seqno = submit_control(bytes_of(release), RGFX_EVT_COMPLETE);
-      // At most 32 MiB can be awaiting replies here. Large blocks, rings and overflow
-      // still wait in the caller, without holding either lock.
-      if (surfaces_in_place_ && !had_queue && block.bytes <= 4 * 1024 * 1024) {
+    }
+    // Never hold the producer lock while taking the allocator lock or waiting.
+    if (surfaces_in_place_ && !had_queue && block.bytes <= kDeferredBlock) {
+      std::lock_guard<std::mutex> blocks(blocks_lock_);
+      if (room_to_defer(block.offset)) {
         std::lock_guard<std::mutex> hold(lock_);
         if (!c.closed && returns_count_ < returns_.size()) {
           ++c.calls;  // Pin this context through the reply, including across detach().
-          returns_[(returns_head_ + returns_count_) % returns_.size()] = block;
+          returns_[returns_count_] = block;
           ++returns_count_;
           returns_changed_.notify_one();
           return;
@@ -1681,12 +1698,32 @@ class Host {
     finish_return(block);
   }
 
+  // A slow earlier release must not hold back an already answered one.
+  // Only this worker takes these waiters out of the map (lock_ held).
+  size_t ready_return() const {
+    const size_t end = returns_count_;
+    for (size_t i = 0; i < end; ++i)
+      if (waiters_.at(returns_[i].seqno).done) return i;
+    return end;
+  }
+
   void release_loop() {
     pthread_setname_np(pthread_self(), "gpu-blocks");
     std::unique_lock<std::mutex> hold(lock_);
     for (;;) {
       returns_changed_.wait(hold, [&] { return returns_count_ != 0; });
-      const BlockReturn block = returns_[returns_head_];
+      size_t i;
+      if (!returns_changed_.wait_for(hold, std::chrono::milliseconds(200), [&] {
+            i = ready_return();
+            return i < returns_count_;
+          })) {
+        const uint64_t offset = returns_[0].offset;
+        hold.unlock();
+        present_none("a block's release waits", offset);
+        hold.lock();
+        continue;
+      }
+      const BlockReturn block = returns_[i];
       hold.unlock();
       finish_return(block);
       // An allocator can wake on reclamation before the queue drains, or see
@@ -1694,7 +1731,7 @@ class Host {
       // under its wait mutex too. The order is blocks_lock_ before lock_.
       std::lock_guard<std::mutex> blocks(blocks_lock_);
       hold.lock();
-      returns_head_ = (returns_head_ + 1) % returns_.size();
+      returns_[i] = returns_[returns_count_ - 1];
       if (--returns_count_ == 0) blocks_changed_.notify_all();
       if (--block.owner->calls == 0 && block.owner->closed) block.owner->wakes_changed.notify_all();
     }
@@ -3979,7 +4016,6 @@ class Host {
   std::thread block_worker_;
   std::condition_variable returns_changed_;
   std::array<BlockReturn, 8> returns_{};
-  size_t returns_head_ = 0;
   std::atomic<size_t> returns_count_{0};  // updated under lock_, sampled under blocks_lock_
   DeferredAnswers deferred_answers_;
   std::unique_ptr<SharedPipelines> shared_pipelines_;
