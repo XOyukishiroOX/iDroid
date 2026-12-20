@@ -15,6 +15,7 @@ def methods(first, after):
 
 
 HARNESS = r'''
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -26,7 +27,12 @@ HARNESS = r'''
 #include <thread>
 #include <vector>
 
-struct Client { unsigned calls = 0; bool closed = false; unsigned context = 1; };
+struct Client {
+  unsigned calls = 0;
+  bool closed = false;
+  unsigned context = 1;
+  std::condition_variable wakes_changed;
+};
 struct RgfxBlockRelease { uint64_t offset, size; };
 constexpr int RGFX_EVT_COMPLETE = 1, RGFX_STATUS_OK = 0;
 struct Host {
@@ -35,7 +41,7 @@ struct Host {
   std::map<uint64_t, uint64_t> free_;
   std::mutex lock_, blocks_lock_, post_lock_;
   std::condition_variable blocks_changed_, returns_changed_;
-  std::atomic<size_t> returns_count_{0};
+  size_t returns_count_ = 0;
   unsigned reclaiming_ = 0;
   uint64_t posted = 0, answered = 0, cleared = 0;
   bool surfaces_in_place_ = true;
@@ -57,13 +63,63 @@ struct Host {
     cleared = offset;
   }
 ''' + methods('  struct BlockReturn {', '  void release_loop()') + r'''
-  std::array<BlockReturn, 8> returns_{};
-''' + methods('  using BlockDeadline', '  // Reclaim detached pages') + methods(
+  std::array<BlockReturn, kReturnSlots> returns_{};
+''' + methods('  struct BlockDeadline', '  // Reclaim detached pages') + methods(
     '  void reclaim_block(', '  static bool in_blocks(') + r'''
 };
 
+constexpr uint64_t block = 4 << 20;
+
+void delayed_coalescing() {
+  Host h;
+  Client c, other;
+  h.free_[26 * block] = 15 * block;  // 100 MiB + [4 MiB pending | 60 MiB free]
+  h.return_block(c, {25 * block, block}, false);
+  assert(c.calls == 1 && !h.answered);
+  assert(h.pending_fit(c, 1, 16 * block, 16384));
+  assert(!h.pending_fit(other, 1, 16 * block, 16384));
+  assert(!h.pending_fit(c, 0, 16 * block, 16384));  // a later release
+  assert(!h.pending_fit(c, 1, 16 * block, 2 * block));  // wrong alignment
+  Host::BlockDeadline expired{std::chrono::steady_clock::now(), 1};
+  std::unique_lock<std::mutex> lock(h.blocks_lock_);
+  assert(!h.wait_for_blocks(lock, expired, &other, 16 * block, 16384));
+  std::thread device([&] {
+    h.finish_return(h.returns_[0]);  // the mock answers after 275 ms
+    std::lock_guard<std::mutex> blocks(h.blocks_lock_);
+    std::lock_guard<std::mutex> hold(h.lock_);
+    h.pop_return(0);
+  });
+  uint64_t offset = 0;
+  Host::BlockDeadline deadline;
+  while (!h.take_block(16 * block, 16384, &offset))
+    assert(h.wait_for_blocks(lock, deadline, &c, 16 * block, 16384));
+  lock.unlock();
+  device.join();
+  assert(offset == 25 * block && h.cleared == offset && !c.calls);
+}
+
+void closing_client() {
+  Host h;
+  Client stream, closing;
+  h.free_[64 * block] = 32 * block;
+  auto enqueue = [&](Client& c, unsigned n) {
+    h.return_block(c, {n * block, block}, false);
+    h.waiters_.at(h.posted).done = true;
+  };
+  enqueue(stream, 1);
+  enqueue(closing, 2);
+  closing.closed = true;
+  for (unsigned n = 3; n != 20; ++n) {
+    const size_t ready = h.ready_return();
+    enqueue(stream, n);  // new answer while the worker clears the selected block
+    h.pop_return(ready);
+    if (n >= 4) assert(!closing.calls);
+  }
+}
+
 int main() {
-  constexpr uint64_t block = 4 << 20;
+  delayed_coalescing();
+  closing_client();
   Host h;
   Client c;
   h.free_[block] = block;

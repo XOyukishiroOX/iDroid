@@ -1646,6 +1646,7 @@ class Host {
   };
 
   static constexpr uint64_t kDeferredBlock = 4 * 1024 * 1024;
+  static constexpr size_t kReturnSlots = 8;
 
   // Under blocks_lock_. Keep the synchronous Free guarantee under pressure:
   // the next Alloc can need these exact pages, even if the reply takes longer
@@ -1707,6 +1708,16 @@ class Host {
     return end;
   }
 
+  // Both locks held. Keep the order of the other entries: new arrivals
+  // must never overtake an answered release while a context is closing.
+  void pop_return(size_t i) {
+    Client& owner = *returns_[i].owner;
+    std::move(returns_.begin() + i + 1, returns_.begin() + returns_count_, returns_.begin() + i);
+    --returns_count_;
+    blocks_changed_.notify_all();  // A refused reply also changes which spans can become free.
+    if (--owner.calls == 0 && owner.closed) owner.wakes_changed.notify_all();
+  }
+
   void release_loop() {
     pthread_setname_np(pthread_self(), "gpu-blocks");
     std::unique_lock<std::mutex> hold(lock_);
@@ -1726,34 +1737,66 @@ class Host {
       const BlockReturn block = returns_[i];
       hold.unlock();
       finish_return(block);
-      // An allocator can wake on reclamation before the queue drains, or see
-      // no reclamation at all on a failed reply. Publish the last dequeue
-      // under its wait mutex too. The order is blocks_lock_ before lock_.
+      // Publish removal under the allocator's wait mutex too.
       std::lock_guard<std::mutex> blocks(blocks_lock_);
       hold.lock();
-      returns_[i] = returns_[returns_count_ - 1];
-      if (--returns_count_ == 0) blocks_changed_.notify_all();
-      if (--block.owner->calls == 0 && block.owner->closed) block.owner->wakes_changed.notify_all();
+      pop_return(i);
     }
   }
 
   // ---- blocks (blocks_lock_ held) ----------------------------------------------------------
 
-  // Allow a failed allocation to see pages just handed back. Only zeroing is guaranteed to
-  // finish independently. A GPU reply might need the allocating client to make progress.
-  using BlockDeadline = std::chrono::steady_clock::time_point;
-  bool wait_for_blocks(std::unique_lock<std::mutex>& blocks, BlockDeadline& deadline) {
-    constexpr auto interval = std::chrono::milliseconds(200);
-    if (reclaiming_) {
-      blocks_changed_.wait_for(blocks, interval);
-    } else {
-      if (!returns_count_.load(std::memory_order_relaxed)) return false;
-      const auto now = std::chrono::steady_clock::now();
-      if (deadline == BlockDeadline{}) deadline = now + interval;
-      if (now >= deadline) return false;
-      // Unusable ranges and unrelated notifications do not renew the budget.
-      blocks_changed_.wait_until(blocks, deadline);
+  struct BlockDeadline {
+    std::chrono::steady_clock::time_point until{};
+    uint64_t through = 0;  // don't keep extending a wait as later frees arrive
+  };
+
+  // Would the caller's earlier frees have made this allocation possible?
+  // Expand each such block into the free spans on either side, then merge
+  // the at most eight intervals. No page is actually handed out here.
+  bool pending_fit(const Client& caller, uint64_t through, uint64_t bytes, uint64_t align) const {
+    std::array<std::pair<uint64_t, uint64_t>, kReturnSlots> spans;
+    size_t n = 0;
+    for (size_t i = 0; i < returns_count_; ++i) {
+      const auto& block = returns_[i];
+      if (block.owner != &caller || block.seqno > through) continue;
+      uint64_t lo = block.offset, hi = lo + block.bytes;
+      auto next = free_.lower_bound(lo);
+      if (next != free_.end() && next->first == hi) hi += next->second;
+      if (next != free_.begin()) {
+        const auto& prev = *std::prev(next);
+        if (prev.first + prev.second == lo) lo = prev.first;
+      }
+      spans[n++] = {lo, hi};
     }
+    std::sort(spans.begin(), spans.begin() + n);
+    uint64_t at = 0, end = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const auto [lo, hi] = spans[i];
+      if (!i || lo > end) at = (lo + align - 1) & ~(align - 1);
+      end = std::max(end, hi);
+      if (at <= end && end - at >= bytes) return true;
+    }
+    return false;
+  }
+
+  // Unrelated GPU work may need the allocating thread to progress. Give it
+  // one bounded wait. The caller's own useful releases used to be synchronous:
+  // wait for those as well as page clearing, returning regularly to check gone().
+  bool wait_for_blocks(std::unique_lock<std::mutex>& blocks, BlockDeadline& deadline,
+                       const Client* caller = nullptr, uint64_t bytes = 0, uint64_t align = 0) {
+    constexpr auto interval = std::chrono::milliseconds(200);
+    if (!returns_count_ && !reclaiming_) return false;
+    const auto now = std::chrono::steady_clock::now();
+    if (deadline.until == std::chrono::steady_clock::time_point{}) {
+      deadline.until = now + interval;
+      for (size_t i = 0; i < returns_count_; ++i)
+        deadline.through = std::max(deadline.through, returns_[i].seqno);
+    }
+    if (now < deadline.until) blocks_changed_.wait_until(blocks, deadline.until);
+    else if (reclaiming_ || (caller && pending_fit(*caller, deadline.through, bytes, align)))
+      blocks_changed_.wait_for(blocks, interval);
+    else return false;
     return true;
   }
 
@@ -2014,7 +2057,7 @@ class Host {
                 break;
               }
             }
-            if (!wait_for_blocks(blocks, deadline)) {
+            if (!wait_for_blocks(blocks, deadline, &c, bytes, align)) {
               // Preserve the first failure and count retries. Never write the log while other
               // clients are waiting for this allocator (including the thread returning memory).
               const uint64_t misses = ++c.block_misses;
@@ -3242,7 +3285,7 @@ class Host {
         }
         if (take_block(kSurfaceTaken, kPage, &offset)) break;
         hold.unlock();
-        if (!wait_for_blocks(blocks, deadline)) return kIOReturnNoResources;
+        if (!wait_for_blocks(blocks, deadline, &c, kSurfaceTaken, kPage)) return kIOReturnNoResources;
         blocks.unlock();
         if (gone()) return kIOReturnAborted;
         hold.lock();
@@ -4015,8 +4058,9 @@ class Host {
   std::map<uint64_t, Waiter> waiters_;
   std::thread block_worker_;
   std::condition_variable returns_changed_;
-  std::array<BlockReturn, 8> returns_{};
-  std::atomic<size_t> returns_count_{0};  // updated under lock_, sampled under blocks_lock_
+  // Changes take blocks_lock_ then lock_. Either lock suffices for reading.
+  std::array<BlockReturn, kReturnSlots> returns_{};
+  size_t returns_count_ = 0;
   DeferredAnswers deferred_answers_;
   std::unique_ptr<SharedPipelines> shared_pipelines_;
   // Pipeline creates the device refused, by pipeline_refusal_key below: the reflection reply
