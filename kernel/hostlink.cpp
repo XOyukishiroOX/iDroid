@@ -174,14 +174,24 @@ void* touch_main(void* arg) {
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
   PanelReader reader;
-  PointerPacer pointer(identity::mac() ? std::max(g_refresh_hz, 60) : 0);
+  // Keep the shared pointer state and delivery to the sink ordered across
+  // readers. The sink may call back into the panel, so don't use g_lock.
+  static std::mutex input_lock;
+  static PointerPacer pointer(g_refresh_hz);
+  PointerPacer::Source source;
+  const bool mac = identity::mac();
   auto emit = [](const Input& event) {
     if (InputSink sink = g_sink.load()) sink(event);
   };
   auto receive = [&](uint8_t* p, size_t n) -> ssize_t {
     // No extra system call for input at or below the refresh rate. When a
     // fast mouse stops, deliver the last sample even if no more bytes arrive.
-    if (const uint64_t deadline = pointer.deadline()) {
+    uint64_t deadline = 0;
+    if (mac) {
+      std::lock_guard hold(input_lock);
+      deadline = pointer.deadline(fd);
+    }
+    if (deadline) {
       const uint64_t now = now_us();
       if (now < deadline) {
         timespec wait{0, static_cast<long>((deadline - now) * 1000)};
@@ -190,7 +200,8 @@ void* touch_main(void* arg) {
         if (ready < 0) return -1;
         if (ready > 0) return recv(fd, p, n, 0);
       }
-      pointer.flush(emit);
+      std::lock_guard hold(input_lock);
+      if (pointer.deadline(fd)) pointer.flush(emit);
     }
     return recv(fd, p, n, 0);
   };
@@ -325,15 +336,24 @@ void* touch_main(void* arg) {
     } else {
       break;
     }
+    if (!mac) {
+      emit(in);
+      continue;
+    }
     const bool motion = in.kind == Input::kPointer || in.kind == Input::kTrackpad;
+    std::lock_guard hold(input_lock);
     const uint64_t tick = in.kind == Input::kPointer ? g_cursor_tick.load(std::memory_order_relaxed) : 0;
-    pointer.submit(in, motion ? now_us() : 0, emit, tick);
+    pointer.submit(source, in, motion ? now_us() : 0, emit, tick);
   }
-  pointer.flush(emit);
   Input ended{};
   ended.kind = Input::kDisconnected;
   ended.source = fd;
-  if (InputSink sink = g_sink.load()) sink(ended);
+  if (mac) {
+    std::lock_guard hold(input_lock);
+    pointer.submit(source, ended, 0, emit);
+  } else {
+    emit(ended);
+  }
   pthread_mutex_lock(&g_lock);
   client->gone = true;
   pthread_cond_broadcast(&g_cond);

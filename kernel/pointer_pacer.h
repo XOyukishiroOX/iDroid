@@ -7,15 +7,22 @@ namespace idroid::hostlink {
 
 // The panel may report hundreds of absolute positions per refresh. A Mac
 // hover wakes WindowServer and often two applications. Keep the newest
-// position until the next refresh interval. Each connection owns its own
-// pacer. Drag paths and trackpad acceleration need each sample. Deliver
-// fast samples together to share a queue wake, preserving their order and
+// position until the next refresh interval. All readers share this pacer
+// under the input lock. Drag paths and trackpad acceleration need each
+// sample. Deliver fast samples together to share a wake, preserving order and
 // timestamps. Flush before any transition, scroll, other input or disconnect.
 class PointerPacer {
  public:
-  explicit PointerPacer(unsigned hz) : period_(hz ? 1'000'000 / hz : 0) {}
+  explicit PointerPacer(int hz) : period_(1'000'000 / (hz > 0 ? hz : 60)) {}
 
-  uint64_t deadline() const { return count_ ? next_ : 0; }
+  struct Source {
+    bool active = false;
+    uint32_t buttons = 0, pad = 0, touch = 0;
+  };
+
+  uint64_t deadline(int fd) const {
+    return count_ && samples_[0].source == fd ? next_ : 0;
+  }
 
   template <class Emit>
   void flush(Emit emit) {
@@ -26,14 +33,31 @@ class PointerPacer {
   }
 
   template <class Emit>
-  void submit(const Input& in, uint64_t now, Emit emit, uint64_t tick = 0) {
+  void submit(Source& source, const Input& in, uint64_t now, Emit emit, uint64_t tick = 0) {
     const bool pointer = in.kind == Input::kPointer;
-    const bool move = pointer && in.b == 1 && in.a == buttons_;
-    const bool hover = move && !buttons_;
-    if (pointer) buttons_ = in.a;
-    const bool pad = in.kind == Input::kTrackpad && in.a == 0 && in.b == 1 && !second_;
-    if (in.kind == Input::kTrackpad && in.a == 1) second_ = in.b < 2;
-    if (!period_ || !(move || pad)) {
+    // IOKit combines all button masks, and direct touches can fall back to
+    // the trackpad. Flush before a second input source changes that state
+    // and bypass pacing until only one remains. Display-only clients don't count.
+    const bool contact = in.kind == Input::kTrackpad || in.kind == Input::kTouch;
+    if (!source.active && (pointer || contact)) {
+      source.active = true;
+      ++sources_;
+    }
+    if (in.kind == Input::kDisconnected && source.active) {
+      source = {};
+      --sources_;
+    }
+    const bool move = pointer && in.b == 1 && in.a == source.buttons;
+    const bool hover = move && !source.buttons && !source.pad && !source.touch;
+    if (pointer) source.buttons = in.a;
+    if (contact && in.a < 2) {
+      auto& down = in.kind == Input::kTrackpad ? source.pad : source.touch;
+      if (in.b < 2) down |= 1u << in.a;
+      else down &= ~(1u << in.a);
+    }
+    const bool pad = in.kind == Input::kTrackpad && in.a == 0 && in.b == 1 &&
+                     !((source.pad | source.touch) & 2);
+    if (sources_ > 1 || !(move || pad)) {
       flush(emit);
       next_ = 0;
       emit(in);
@@ -51,13 +75,13 @@ class PointerPacer {
       if (hover) count_ = 0;
       Input& saved = samples_[count_++];
       saved = in;
-      if (!hover && !saved.time_ns) saved.time_ns = now * 1000;
+      if (!saved.time_ns) saved.time_ns = now * 1000;
       if (count_ == kCapacity) deliver(emit);
       return;
     }
     if (hover) count_ = 0;
     else deliver(emit);
-    if (now >= next_ + period_) next_ = now;
+    if (!next_ || now >= next_ + period_) next_ = now;
     next_ += period_;
     emit(in);
   }
@@ -97,8 +121,8 @@ class PointerPacer {
   uint64_t last_ = 0, previous_ = 0;
   unsigned misses_ = 0;
   bool aligned_ = false;
-  uint32_t buttons_ = 0;
-  bool second_ = false, pad_ = false;
+  unsigned sources_ = 0;
+  bool pad_ = false;
   unsigned count_ = 0;
   Input samples_[kCapacity]{};
 };
