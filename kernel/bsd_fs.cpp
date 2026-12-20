@@ -587,6 +587,7 @@ constexpr uint32_t kCmnExtValidMask = 0x1FFC, kForkValidMask = 0x3;
 // Only sealed macOS directories can use the open handle directly. Mutable
 // paths keep the ordinary walk, including guest symlink and mount rules.
 struct BulkDirectory {
+  const uint32_t* attrs;  // checked once before the first directory read
   int sealed_fd;
   uint64_t ino = 0;
 };
@@ -603,11 +604,12 @@ int document_flags(int fd, uint32_t* flags, uint32_t* id, bool finish = false, b
   return *id ? 0 : d::EIO_;
 }
 
-Sys do_getattrlist(const char* host_path, const char* guest_path, const void* alist, uint64_t buf,
+Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
                    uint64_t size, uint64_t options, int fd = -1, bool dir_only = false,
                    BulkDirectory* bulk = nullptr) {
-  uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
-  memcpy(al, alist, sizeof al);
+  uint32_t single[6];  // bitmapcount|reserved, common, vol, dir, file, fork
+  if (!bulk && !copy_in(single, alist, sizeof single)) return Sys::fail(d::EFAULT_);
+  const uint32_t* al = bulk ? bulk->attrs : single;
   uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4], fork = al[5];
   const bool use_fork = (options & kFsoptCmnExtended) != 0;
   const uint32_t ext = use_fork ? fork & kCmnExtKnown : 0;
@@ -2850,7 +2852,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (n == B_fgetattrlist) {
         if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
         path::resolve(gpath, true, hp);
-        *out = do_getattrlist(hp, gpath, gp<uint8_t>(a[1]), a[2], a[3], a[4], static_cast<int>(a[0]));
+        *out = do_getattrlist(hp, gpath, a[1], a[2], a[3], a[4], static_cast<int>(a[0]));
         return true;
       }
       bool isat = n == B_getattrlistat;
@@ -2866,7 +2868,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = at_path(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, gpth, follow, hp,
                        gpath, no_links))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
-      *out = do_getattrlist(hp, gpath, gp<uint8_t>(a[isat ? 2 : 1]), a[isat ? 3 : 2], a[isat ? 4 : 3], opts, -1, dir_only);
+      *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts, -1, dir_only);
       return true;
     }
     case B_setattrlist: case B_setattrlistat: case B_fsetattrlist: {
@@ -2988,7 +2990,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const bool sealed = dir_host[0] != 0;
       if (!sealed && (e = path::resolve(dir_guest, true, dir_host))) { *out = Sys::fail(e); return true; }
       char ch[path::kMax], cg[path::kMax];
-      BulkDirectory bulk{sealed ? dfd : -1};
+      BulkDirectory bulk{al, sealed ? dfd : -1};
       const size_t hlen = strlen(dir_host);
       const size_t glen = (dir_guest[0] == '/' && dir_guest[1] == '\0') ? 0 : strlen(dir_guest);
       if (hlen + 1 < sizeof ch) {
@@ -3022,7 +3024,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           // truncates what does not fit, and a cut-off record would end the buffer).
           uint64_t left = a[3] - used;
           alignas(8) uint8_t rec[8192];
-          Sys r = do_getattrlist(ch, cg, al, reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
+          Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
                                  kFsoptNoFollow | kFsoptCmnExtended | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/), -1, false,
                                  &bulk);
           if (r.err) {
