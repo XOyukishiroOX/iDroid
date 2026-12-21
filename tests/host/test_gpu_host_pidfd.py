@@ -40,6 +40,8 @@ class GpuHostPidfdTest(unittest.TestCase):
         setup = gpu[gpu.index("    const int pfd = pidfd::open(peer.pid);"):]
         setup = setup[:setup.index("\n  }\n  ::close(fd);")]
         spawn = proc[proc.index("  // File actions ("):proc.index("  if (flags & 0x400)")]
+        # replace_guest_slot also tracks in-flight CLOEXEC pipe duplicates across fork.
+        pipe_state = bsd[bsd.index("Lock g_pipe_exec_lock;"):bsd.index("void note_exec_pipe(")]
         start = bsd.index("Sys bsd(Ctx& c,")
         front = bsd[start:bsd.index("  switch (n) {", start)]
         front = front.replace("Sys bsd(Ctx& c,", "Sys bsd_front(Ctx& c,", 1) + "  return Sys::ok();\n}\n"
@@ -50,13 +52,17 @@ class GpuHostPidfdTest(unittest.TestCase):
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <poll.h>
 #include <signal.h>
 #include <string>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 #include "kernel/lock.h"
 #include "kernel/fileport.h"
@@ -101,6 +107,7 @@ void necp_duplicated(int, int) {}
 int spawn_open(const char*, int, unsigned) { std::abort(); }
 Lock g_open_lock, fd_slots[256];
 std::vector<int> g_pending_opens;
+''' + pipe_state + function(bsd, "bool anonymous_pipe(") + "\n" + function(bsd, "void note_exec_pipe(") + r'''
 ''' + function(bsd, "Lock& fd_slot(int fd) {") + "\ntemplate<class F>\n" + function(bsd, "int change_fd(") + "\n" + function(bsd, "int close_guest_slot(") + "\n" + function(bsd, "int replace_guest_slot(") + "\n" + function(bsd, "static bool takes_fd(") + "\n" + front + "\n" + function(info, "bool is_hidden_fd(") + r'''
 }
 namespace proc {
