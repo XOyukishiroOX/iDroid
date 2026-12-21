@@ -646,6 +646,33 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
 }
 
 
+// Count 16 KiB guest pages, even on a host using 4 KiB pages. A single
+// resident subpage is enough. Recurse keeps its existing scan limit.
+uint32_t resident_pages(uint64_t lo, uint64_t hi, uint64_t scan_limit) {
+  long host_page = sysconf(_SC_PAGESIZE);
+  if (host_page > 0 && vm::kPage >= static_cast<uint64_t>(host_page)) {
+    uint64_t per = vm::kPage / static_cast<uint64_t>(host_page);
+    uint64_t scan_lo = vm::round_down(lo);
+    uint64_t scan_hi = vm::round_up(hi);
+    if (scan_hi > scan_lo && scan_hi - scan_lo > scan_limit) scan_hi = scan_lo + scan_limit;
+    uint32_t resident = 0;
+    unsigned char vec[1024];
+    uint64_t chunk_bytes = ((sizeof vec / per) * per) * static_cast<uint64_t>(host_page);
+    for (uint64_t cur = scan_lo; cur < scan_hi; cur += chunk_bytes) {
+      size_t len = static_cast<size_t>(std::min(chunk_bytes, scan_hi - cur));
+      if (::mincore(reinterpret_cast<void*>(cur), len, vec) != 0) break;
+      size_t hpages = len / static_cast<size_t>(host_page);
+      for (size_t i = 0; i + per <= hpages; i += per) {
+        bool in = false;
+        for (uint64_t k = 0; k < per; ++k) in |= (vec[i + k] & 1) != 0;
+        if (in) ++resident;
+      }
+    }
+    return resident;
+  }
+  return 0;
+}
+
 }  // namespace
 
 uint64_t self_limit_bytes_remaining() {
@@ -1484,7 +1511,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       }
       int target_task = resolve_task();
       bool self_task = (target_task == ipc::current_task() && target_task >= 0);
-      if ((!recurse && (kind != Kobj::kTask || !self_task || (flavor != 9 && flavor != 10))) || target_task < 0) {
+      const bool top = !recurse && flavor == 12;  // VM_REGION_TOP_INFO
+      if (top && (rq.data_size < 16 || cnt < 5)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      if ((!recurse && (kind != Kobj::kTask || !self_task || (!top && flavor != 9 && flavor != 10))) ||
+          target_task < 0) {
         ILOG(kMissing, "mach_vm_region task %llu flavor %d", (unsigned long long)rq.kobj_data, flavor);
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
@@ -1540,30 +1573,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         memcpy(info + 3, &off, 8);
         // Short info omits the four per-page counts.
         uint32_t words = cnt < 16 ? 12 : 16;
-        if (words == 16 && self_task) {
-          long host_page = sysconf(_SC_PAGESIZE);
-          if (host_page > 0 && vm::kPage >= static_cast<uint64_t>(host_page)) {
-            uint64_t per = vm::kPage / static_cast<uint64_t>(host_page);
-            uint64_t scan_lo = vm::round_down(lo);
-            uint64_t scan_hi = vm::round_up(hi);
-            uint64_t max_bytes = 64ull << 20;
-            if (scan_hi > scan_lo && scan_hi - scan_lo > max_bytes) scan_hi = scan_lo + max_bytes;
-            uint32_t resident = 0;
-            unsigned char vec[1024];
-            uint64_t chunk_bytes = ((sizeof vec / per) * per) * static_cast<uint64_t>(host_page);
-            for (uint64_t cur = scan_lo; cur < scan_hi; cur += chunk_bytes) {
-              size_t len = static_cast<size_t>(std::min(chunk_bytes, scan_hi - cur));
-              if (::mincore(reinterpret_cast<void*>(cur), len, vec) != 0) break;
-              size_t hpages = len / static_cast<size_t>(host_page);
-              for (size_t i = 0; i + per <= hpages; i += per) {
-                bool in = false;
-                for (uint64_t k = 0; k < per; ++k) in |= (vec[i + k] & 1) != 0;
-                if (in) ++resident;
-              }
-            }
-            info[6] = resident;  // pages_resident
-          }
-        }
+        if (words == 16 && self_task) info[6] = resident_pages(lo, hi, 64ull << 20);
         info[words - 5] = (shared ? 4u : 2u) << 24;  // SM_SHARED / SM_PRIVATE
         sp.u64(lo);
         sp.u64(hi - lo);
@@ -1576,6 +1586,18 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       sp.ports.push_back(0);  // object_name: always null
       sp.u64(lo);
       sp.u64(hi - lo);
+      if (top) {
+        // osfmk/mach/vm_region.h: vm_region_top_info. Attribute pages by
+        // mapping mode, as for recurse. Linux exposes no Mach object or
+        // reference count here, so leave those fields unspecified.
+        uint32_t info[5] = {};
+        info[shared ? 3 : 2] = resident_pages(lo, hi, UINT64_MAX);
+        info[4] = shared ? 4 : 2;  // SM_SHARED / SM_PRIVATE
+        sp.u32(5);
+        sp.append(info, sizeof info);
+        n = r.spec(sp);
+        return 0;
+      }
       // vm_region_basic_info_64 (packed, 36 bytes): protection, max_protection, inheritance,
       // shared, reserved, offset, behavior, user_wired_count. Flavor 10 is the 32-bit form.
       uint32_t words = flavor == 9 ? 9 : 8;

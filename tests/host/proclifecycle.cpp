@@ -52,6 +52,9 @@ namespace torch {
 void on_process_exit() {}
 void release_process(int32_t) {}
 }
+namespace identity {
+bool mac() { return false; }
+}
 
 namespace vm {
 int map_anon(uint64_t*, uint64_t, uint64_t, uint32_t, int) { fatal("unexpected mapping"); }

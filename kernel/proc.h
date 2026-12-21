@@ -88,8 +88,10 @@ uint32_t watch_signal(int32_t dsig);
 
 // Resolves `guest_path` to its canonical guest path (falling back to `guest_path` if resolution
 // fails), opens and holds the executable for csops, and stores path, comm, and image under the
-// process table lock. Writes the stored path to `canonical_out` when non-null.
-void record_exec_image(const char* guest_path, char* canonical_out, size_t canonical_cap);
+// process table lock, with the exec's arguments (argv, argc of them: see exec_of). Writes the
+// stored path to `canonical_out` when non-null.
+void record_exec_image(const char* guest_path, char* canonical_out, size_t canonical_cap,
+                       int argc = 0, const char* const* argv = nullptr);
 
 // Read the 16-byte _posix_spawnattr prefix and the process type if present.
 // A zero size ignores attr. An absent type is zero, preserving the inherited type.
@@ -144,6 +146,11 @@ int terminate_process(int32_t pid);
 trap::Sys getppid();
 // The canonical guest path of a process's executable (false: no such process).
 bool path_of(int32_t pid, char* out, size_t cap);
+// The executable's path (as path_of) and the arguments of the process's exec (the first
+// ones, whole, NUL-ended; argc counts them), of the one exec: for KERN_PROCARGS2. len is 0
+// where none were kept. false: no such process.
+bool exec_of(int32_t pid, char* path, size_t path_cap, uint32_t* argc, char* out, size_t cap,
+             size_t* len);
 // The file a process's executable was mapped from at exec. XNU ties a process's code
 // signature to that file (its vnode), not to whatever its path names later: an app
 // reinstalled while it runs keeps the old build's signature until it exits. The process
@@ -316,6 +323,10 @@ struct NetSnapshot {
 };
 int snapshot_net(NetSnapshot* out, int max_out);
 uint64_t start_abstime_of(int32_t pid);
+// When a process started, on the wall clock (XNU's p_start: kinfo_proc's p_starttime and
+// proc_bsdinfo's pbi_start_tvsec/usec, from which ps reckons ELAPSED and STARTED).
+// false: no such process.
+bool start_time_of(int32_t pid, int64_t* sec, int32_t* usec);
 
 // This process's credentials (XNU keeps them per process, across fork and exec).
 struct Cred {
