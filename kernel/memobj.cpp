@@ -1355,7 +1355,7 @@ bool extend_cow_guard(uint64_t addr, uint64_t split, uint64_t end, int prot) {
   } else if (prot != PROT_READ || !insert_slot_locked({addr, end, 0, 0, prot, true, false, true})) {
     return false;
   }
-  g_regions.forget(addr, end);
+  forget_region(addr, end - addr);
   bump_maps_gen();
   return true;
 }

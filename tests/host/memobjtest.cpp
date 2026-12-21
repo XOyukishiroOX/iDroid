@@ -1117,6 +1117,8 @@ int main() {
     src_insn[0] = 0x528002a0u;
     src_insn[1] = 0xd65f03c0u;
     __builtin___clear_cache(reinterpret_cast<char*>(code_src), reinterpret_cast<char*>(code_src + 8));
+    // As in vm::protect, discard map_anon's fresh RW note before changing the host mapping.
+    memobj::on_protect(code_src, vm::kPage, PROT_READ | PROT_EXEC);
     check(mprotect(reinterpret_cast<void*>(code_src), vm::kPage, PROT_READ | PROT_EXEC) == 0,
           "exec entry: mark source page RX");
 
@@ -1353,6 +1355,7 @@ int main() {
     mix_code[1] = 0xd65f03c0u;  // ret
     mix_data[0] = 0x12345678u;
     __builtin___clear_cache(reinterpret_cast<char*>(mix_base), reinterpret_cast<char*>(mix_base + 8));
+    memobj::on_protect(mix_base, vm::kPage, PROT_READ | PROT_EXEC);
     check(mprotect(reinterpret_cast<void*>(mix_base), vm::kPage, PROT_READ | PROT_EXEC) == 0,
           "multi-VMA make_entry: mark page 0 RX while page 1 stays RW");
 
