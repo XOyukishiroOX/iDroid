@@ -21,6 +21,7 @@
 #include "cpu_topo.h"
 #include "darwin.h"
 #include "identity.h"
+#include "iokit.h"
 #include "panel_clients.h"
 #include "loader.h"
 #include "log.h"
@@ -119,6 +120,9 @@ const Entry kEntries[] = {
     {"kern.wq_max_threads", {0}, [] { return i32(512); }},
     {"kern.uuid", {0}, [] { return str("2E2AB47B-9C29-3D5B-9F11-2F6E6C2C1A27"); }},
     {"kern.bootsessionuuid", {0}, [] { return str(boot_session_uuid()); }},
+    // The booted volume's UUID: apfs_boot_util finds the boot device by it, and AppSSODaemon
+    // aborts where it is missing (+[NSString stringWithUTF8String:]: NULL cString).
+    {"kern.bootuuid", {0}, [] { return str(iokit::boot_volume_uuid()); }},
     {"kern.osvariant_status", {0}, [] { return i64(0); }},
     {"kern.dyld_system_flags", {0}, [] { return i64(0); }},
     {"kern.monotonicclock", {0}, [] { return i32(1); }},
@@ -302,6 +306,8 @@ const Entry* by_oid(const int* oid, unsigned n) {
 
 Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
   Value v = e.get();
+  // A string with no value: the name is not there on this system (XNU answers ENOENT).
+  if (v.type == T::kStr && !v.s) return Sys::fail(d::ENOENT_);
   int32_t i32v = static_cast<int32_t>(v.i);
   const void* src;
   size_t len;
