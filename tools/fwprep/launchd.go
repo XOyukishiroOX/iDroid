@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v34\n"
+const launchdPruneVersion = "p1-2-v35\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -789,6 +789,13 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex bool) {
 			if watch || label != "com.apple.weatherd" {
 				delete(job, "LaunchEvents")
 			}
+			// registry.go strips filesystems:e-apfs so usermanagerd boots on the single Data
+			// volume; spaceattributiond is the only daemon gated on filesystems:e-apfs, and
+			// without it Settings > General > iPhone Storage fails with "Unable to load app
+			// storage detail".
+			if label == "com.apple.spaceattributiond" {
+				delete(job, "_LimitLoadToDeviceTree")
+			}
 		}
 	}
 	if appex, ok := doc["AppExtensions"].(map[string]any); ok {
@@ -952,6 +959,10 @@ func jobCmd(args []string) (result error) {
 	// jobs (after cache repairs, which may re-prune launchd from .orig), and the login
 	// background and password hint for older roots.
 	if isMac(*root) {
+		// macOS's launchd has dirs_cleaner set aside /tmp, /var/run and /var/boot at every
+		// boot as iOS's does, and nothing deletes them here either. First, so that no failure
+		// of the jobs below keeps it from being done.
+		clearSetAside(*root)
 		if err := refreshMacLaunchd(*root); err != nil {
 			return err
 		}

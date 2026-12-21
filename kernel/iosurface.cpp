@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -335,11 +336,15 @@ void oss_build_dict(const std::vector<KvEntry>& entries, std::vector<uint8_t>& o
     memcpy(b, &w, 4);
     out.insert(out.end(), b, b + 4);
   };
+  std::vector<const KvEntry*> valid;
+  valid.reserve(entries.size());
+  for (const auto& e : entries) {
+    if (e.val.size() >= 8) valid.push_back(&e);
+  }
   push_u32(0x000000d3u);  // kOSSerializeBinarySignature
-  push_u32(0x80000000u | (1u << 24) | static_cast<uint32_t>(entries.size()));
-  for (size_t i = 0; i < entries.size(); ++i) {
-    const auto& e = entries[i];
-    if (e.val.size() < 8) continue;
+  push_u32(0x80000000u | (1u << 24) | static_cast<uint32_t>(valid.size()));
+  for (size_t i = 0; i < valid.size(); ++i) {
+    const auto& e = *valid[i];
     const uint32_t klen1 = static_cast<uint32_t>(e.key.size() + 1);
     push_u32((8u << 24) | klen1);  // kOSSerializeSymbol (NUL-terminated)
     out.insert(out.end(), e.key.begin(), e.key.end());
@@ -347,7 +352,7 @@ void oss_build_dict(const std::vector<KvEntry>& entries, std::vector<uint8_t>& o
     while (out.size() & 3u) out.push_back(0);
     uint32_t vroot = 0;
     memcpy(&vroot, e.val.data() + 4, 4);
-    if (i + 1 == entries.size()) vroot |= 0x80000000u;
+    if (i + 1 == valid.size()) vroot |= 0x80000000u;
     else vroot &= ~0x80000000u;
     push_u32(vroot);
     out.insert(out.end(), e.val.begin() + 8, e.val.end());
@@ -1203,10 +1208,23 @@ void set_bulk_attachments(uint8_t* at, const uint8_t* from, uint64_t have, uint6
 // The same in the state page of surface id, where every client reads them.
 static int32_t change_bulk_attachments(uint32_t id, const uint8_t* from, uint64_t have, uint64_t changed) {
   if (have > kBulkAttachments) return kIOReturnBadArgument;
+  const bool seed_empty_dict = from && changed && have >= kBulkAttachments;
+  // Take the per-surface KV stripe outside g->lock so empty-dict metadata initialization
+  // cannot overwrite a concurrent selector 9/11 update, while keeping the live local
+  // reference check (no SurfacePin fallback).
+  std::optional<shm::Hold> kh;
+  if (seed_empty_dict) kh.emplace(kv_lock_for(id));
   Local l;
   if (!local(id, &l)) return kIOReturnNotFound;
   shm::Hold h(g->lock);  // two processes changing different ones
   set_bulk_attachments(reinterpret_cast<uint8_t*>(l.addr + kStBulk), from, have, changed);
+  // QuartzCore calls IOSurfaceCopyAllValues on surfaces with bulk attachments and passes the
+  // result directly to CFDictionaryGetValue; IOSurfaceClientCopyAllValues returns NULL if
+  // kStAttachSize is 0. Expose an empty dict (8B OSSerializeBinary) until KV entries exist.
+  if (seed_empty_dict && word(l, kStAttachSize)->load() == 0) {
+    word(l, kStAttachSize)->store(8);
+    if (word(l, kStAttachSeed)->load() == 0) word(l, kStAttachSeed)->store(3);
+  }
   return 0;
 }
 

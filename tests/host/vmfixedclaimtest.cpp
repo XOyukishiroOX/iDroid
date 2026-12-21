@@ -55,6 +55,7 @@ bool mac() { return false; }
 namespace memobj {
 bool prepare_write(uint64_t, uint64_t) { return false; }
 void forget_region(uint64_t, uint64_t) {}
+void note_fresh(uint64_t, uint64_t) {}
 void on_unmap(uint64_t addr, uint64_t len) {
   // Deterministic TOCTOU probe: while vm::map_anon(VM_FLAGS_FIXED) is between its free check
   // and mmap(MAP_FIXED), simulate another thread calling vm::allocate() after g_alloc_cur was
