@@ -68,7 +68,7 @@ class PanelArgumentsTest(unittest.TestCase):
         with patch.object(panel.socket, "create_connection"), patch.object(panel, "Frames") as frames:
             frames.return_value.cond = threading.Condition()
             with self.assertRaises(SystemExit) as caught:
-                panel.main(["rec", "save", ".", "0"])
+                panel.main(["rec", "save", "frames", "0"])
         self.assertEqual(caught.exception.code, panel.__doc__)
 
     def test_tap_rejects_a_position_off_the_panel(self):
