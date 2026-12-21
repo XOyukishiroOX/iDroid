@@ -2080,11 +2080,14 @@ int guest_sigprocmask(ThreadHost* th, int how, uint64_t set_addr, uint64_t oset_
   return 0;
 }
 
-int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
+// Both sigsuspend and masked pselect must check already queued guest signals
+// and atomically switch the host mask when sleeping. A null array denotes
+// sigsuspend (pselect supplies its stack buffer even for zero descriptors).
+static int masked_wait(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count, int timeout) {
   dmask &= ~kUncatchableDarwinMask;
   const uint32_t old_dmask = th ? th->guest_sigmask : read_host_sigmask_darwin();
   // Block all deliverable host signals before checking pending bits so a signal arriving
-  // right before ::sigsuspend cannot be queued without waking the wait (lost wakeup).
+  // right before the wait cannot be queued without waking the wait (lost wakeup).
   sigset_t all_deliv{}, saved_lmask{}, lmask{};
   sigemptyset(&all_deliv);
   for (int dsig : kDeliverableDarwinSigs) {
@@ -2099,7 +2102,8 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
     // thread_terminate: the thread ends as this returns.
     if (th && load(&th->terminating)) {
       pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
-      return d::EINTR_;
+      errno = EINTR;
+      return -1;
     }
     if (__atomic_exchange_n(&g_need_reap_children, 0, __ATOMIC_ACQ_REL) ||
         (g_sigchld_autoreap.load(std::memory_order_acquire) &&
@@ -2108,20 +2112,37 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
     }
     uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
     uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
-    if (((th_pend | gl_pend) & ~dmask) != 0) {
-      if (th) {
-        th->sigsuspend_restore_mask = old_dmask;
-        th->sigsuspend_temp_mask = dmask;
-        th->has_sigsuspend_restore = 1;
+    int result = -1, error = EINTR;
+    if (!((th_pend | gl_pend) & ~dmask)) {
+      threads::BlockingGuard bg(timeout != 0);
+      if (!fds) {
+        ::sigsuspend(&lmask);
+        continue;
       }
-      pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
-      return d::EINTR_;
+      timespec ts{timeout / 1000, (timeout % 1000) * 1000000L};
+      result = ppoll(fds, count, timeout < 0 ? nullptr : &ts, &lmask);
+      error = errno;
     }
-    {
-      threads::BlockingGuard bg;
-      ::sigsuspend(&lmask);
+    // The host handler queues the signal while in ikernel. Let call_leave
+    // select it under the temporary mask and sigreturn restore the old one.
+    if (result < 0 && error == EINTR && th) {
+      th->sigsuspend_restore_mask = old_dmask;
+      th->sigsuspend_temp_mask = dmask;
+      th->has_sigsuspend_restore = 1;
     }
+    pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
+    if (result < 0) errno = error;
+    return result;
   }
+}
+
+int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
+  masked_wait(th, dmask, nullptr, 0, -1);
+  return d::EINTR_;
+}
+
+int guest_masked_poll(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count, int timeout) {
+  return masked_wait(th, dmask, fds, count, timeout);
 }
 
 int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr) {
