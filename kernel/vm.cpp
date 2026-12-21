@@ -551,7 +551,9 @@ static int map_region(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t 
 }
 
 int map_anon(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, int prot) {
-  return map_region(addr, size, mask, flags, prot, nullptr);
+  const int kr = map_region(addr, size, mask, flags, prot, nullptr);
+  if (kr == 0 && prot == (PROT_READ | PROT_WRITE)) memobj::note_fresh(*addr, size);
+  return kr;
 }
 
 int map_staged(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags, int prot, void* staged) {

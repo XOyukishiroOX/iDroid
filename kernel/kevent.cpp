@@ -113,7 +113,7 @@ struct Knote {
 struct Kq {
   bool used;
   bool workq;
-  int fd;  // live nonblocking eventfd for poll and nested queues, shared by dup
+  int fd;  // one live descriptor for poll/select; dup shares the same eventfd
   std::atomic<uint32_t> seq;
   std::atomic<uint32_t> waiters;
   uint32_t active_refs;  // active fd_closed()/kevent() calls holding this kq index
@@ -404,6 +404,12 @@ void active_list_add(int i) {
     k.active_prev = id;
     k.active_next = id;
     g_kqs[k.kq].active_head = id;
+    // poll/select see the nonblocking eventfd. Keep it readable exactly while
+    // the active list is nonempty, including across partial kevent batches.
+    int fd = g_kqs[k.kq].fd;
+    if (fd >= 0) {
+      while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+    }
   } else {
     uint16_t tail = g_knotes[head - 1].active_prev;
     k.active_prev = tail;
@@ -420,16 +426,13 @@ void active_list_remove(int i) {
   uint16_t id = static_cast<uint16_t>(i + 1);
   uint16_t prev = k.active_prev, next = k.active_next;
   if (next == id) {
-    Kq& q = g_kqs[k.kq];
-    q.active_head = 0;
-    // A dispatch read source observing this queue re-arms after each delivery.
-    // Leaving the eventfd readable after the last event sends it straight back
-    // to an empty queue. Drain all accumulated notifications under g_lock, in
-    // the same critical section as signal_kq, including on disable and delete.
-    if (q.fd >= 0) {
-      uint64_t count;
-      ssize_t n;
-      do n = read(q.fd, &count, sizeof count); while (n < 0 && errno == EINTR);
+    g_kqs[k.kq].active_head = 0;
+    // The last removal and first insertion are serialized by g_lock, so
+    // clearing readiness cannot eat a concurrent activation.
+    int fd = g_kqs[k.kq].fd;
+    if (fd >= 0) {
+      eventfd_t value;
+      while (eventfd_read(fd, &value) < 0 && errno == EINTR) {}
     }
   } else {
     g_knotes[prev - 1].active_next = next;
@@ -476,11 +479,6 @@ void signal_kq(int kq) {
   if (q.workq) return;  // activate() asks for the right kind of workqueue thread
   q.seq.fetch_add(1, std::memory_order_release);
   if (q.waiters.load(std::memory_order_relaxed) > 0) queue_wake(&q.seq, true);
-  uint64_t one = 1;
-  if (q.fd >= 0) {
-    ssize_t n;
-    do n = write(q.fd, &one, sizeof one); while (n < 0 && errno == EINTR);
-  }
 }
 
 uint32_t g_hook_gen = 0;
@@ -1726,7 +1724,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     if (k.used && !k.dying && k.enabled && k.active) {
       // Round-robin: requeue a still-active knote at the tail so level-triggered
       // or multi-message knotes do not starve other pending events.
-      // A lone event is already at the tail. Do not clear its queue's readiness.
+      // A singleton is already last. Keep its readiness asserted.
       if (k.active_next != i + 1) {
         active_list_remove(i);
         active_list_add(i);

@@ -1134,6 +1134,18 @@ int main() {
 
       // Single-key set_value ([value, key]) and bulk attachment coexist cleanly.
       check(set(3, 0x4000) == 0 && at[100] == 3, "bulk attachment still active before KV writes");
+      check(st_word(0x20) == 3 && st_word(0x28) == 8,
+            "bulk attachment exposes empty dict size so IOSurfaceCopyAllValues does not return NULL");
+      {
+        std::vector<uint8_t> empty_dict;
+        uint32_t emagic = 0, edef = 0;
+        if (kv_get(id, "", empty_dict) == 0 && empty_dict.size() == 20) {
+          memcpy(&emagic, empty_dict.data() + 12, 4);
+          memcpy(&edef, empty_dict.data() + 16, 4);
+        }
+        check(empty_dict.size() == 20 && emagic == 0x000000d3u && edef == 0x81000000u,
+              "bulk-only selector 10 returns valid 8-byte empty OSSerializeBinary dictionary");
+      }
       std::string set1 = kv_hdr(id);
       push_u32(set1, 0x000000d3u);
       push_u32(set1, 0x80000000u | (2u << 24) | 2u);
