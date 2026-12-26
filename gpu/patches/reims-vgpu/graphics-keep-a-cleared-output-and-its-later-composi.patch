@@ -9,14 +9,14 @@ A pass can clear a shared destination before rendering the scene offscreen. On a
 Upstream-Status: Pending
 Signed-off-by: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
 ---
- .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 68 ++++++++++++++++++-
- 1 file changed, 67 insertions(+), 1 deletion(-)
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 91 ++++++++++++++++++-
+ 1 file changed, 90 insertions(+), 1 deletion(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-index 063597ca7c84a39e2ed2d80158a2cc572f66db26..89c856b4802182cf63f20ce9519969d60a3bd327 100644
+index 063597ca7c84a39e2ed2d80158a2cc572f66db26..a1a183699d567f089b6f57b8003d7030aa9ebb9c 100644
 --- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-@@ -1398,6 +1398,38 @@ fn names_order(ops: &[u8]) -> bool {
+@@ -1398,6 +1398,39 @@ fn names_order(ops: &[u8]) -> bool {
      take(ops).order.is_some()
  }
  
@@ -29,8 +29,9 @@ index 063597ca7c84a39e2ed2d80158a2cc572f66db26..89c856b4802182cf63f20ce9519969d6
 +    const CLEAR: u32 = 2;
 +    let mut passes = op_bodies(ops)
 +        .filter(|&(tag, _)| tag == RGFX_OP_ENCODER_BEGIN_RENDER)
-+        .map(|(_, body)| {
++        .filter_map(|(_, body)| {
 +            let pass = read::<RgfxRenderPassDesc>(body)?;
++            // Depth-only prepasses do not establish the first colour target.
 +            if pass.color_count == 0 {
 +                return None;
 +            }
@@ -38,12 +39,12 @@ index 063597ca7c84a39e2ed2d80158a2cc572f66db26..89c856b4802182cf63f20ce9519969d6
 +                body.get(RGFX_RENDER_PASS_COLOR_OFFSET as usize..)?,
 +            )
 +        });
-+    let Some(Some(first)) = passes.next() else {
++    let Some(first) = passes.next() else {
 +        return false;
 +    };
 +    first.texture_obj_id != 0
 +        && first.load_action == CLEAR
-+        && passes.flatten().any(|next| {
++        && passes.any(|next| {
 +            next.load_action == LOAD
 +                && next.texture_obj_id == first.texture_obj_id
 +                && next.level == first.level
@@ -55,7 +56,7 @@ index 063597ca7c84a39e2ed2d80158a2cc572f66db26..89c856b4802182cf63f20ce9519969d6
  /// Each op of the op stream `ops`, in stream order: its tag and its body, read in place. It stops
  /// at an op it cannot step past, as the walk does.
  pub(super) fn op_bodies(mut ops: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
-@@ -2528,7 +2560,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2528,7 +2561,7 @@ impl<P: Platform> GraphicsDecoder<P> {
          }
          // Committed in parts as it is walked, where it may be ([`super::split`]): a buffer of a
          // context whose walk is not ordered, that waits for no event and is behind none that does.
@@ -64,7 +65,7 @@ index 063597ca7c84a39e2ed2d80158a2cc572f66db26..89c856b4802182cf63f20ce9519969d6
              .then_some(self.context)
              .flatten()
              .map(|context| Splitting {
-@@ -5576,6 +5608,40 @@ mod tests {
+@@ -5576,6 +5609,62 @@ mod tests {
          (p, dec)
      }
  
@@ -100,6 +101,28 @@ index 063597ca7c84a39e2ed2d80158a2cc572f66db26..89c856b4802182cf63f20ce9519969d6
 +        assert!(reloads_clear(&scene));
 +        assert!(!reloads_clear(&[pass(4, 1, 0), scene].concat()));
 +        assert!(!reloads_clear(&op(RGFX_OP_ENCODER_BEGIN_RENDER, &[])));
++
++        let mut depth = RgfxRenderPassDesc::default();
++        depth.depth.texture_obj_id = 5;
++        depth.depth.load_action = 2;
++        let mut prepass = op(RGFX_OP_ENCODER_BEGIN_RENDER, depth.as_bytes());
++        prepass.extend(op(RGFX_OP_ENCODER_END, &[]));
++        let commits = |ops: &[u8]| {
++            let Split { p, mut dec, .. } = splitting();
++            let message = command_buffer_message(300, 30, ops);
++            assert_eq!(dec.decode(&p.device(), &message).unwrap(), Ok(()));
++            let count = p.world().committed().len();
++            p.world().complete_all(CompleteOn::Caller);
++            count
++        };
++        // The first pass writes only depth. A later composite reloads the
++        // first colour target, so a peer queue must never see just its clear.
++        let mut frame = [prepass.clone(), pass(4, 2, 0), pass(5, 2, 0)].concat();
++        assert!(commits(&frame) > 1, "unrelated targets can still split");
++        frame.extend(pass(4, 1, 0));
++        assert_eq!(commits(&frame), 1, "the output stays in one commit");
++        let load_first = [prepass, pass(4, 1, 0), frame].concat();
++        assert!(commits(&load_first) > 1, "a load-first frame can split");
 +    }
 +
      /// An `ENCODER_BEGIN_RENDER` body: one colour attachment (texture 4, clear then
