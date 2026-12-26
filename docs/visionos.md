@@ -27,7 +27,8 @@ reachable with one pointer, since a horizontal swipe on Home can select an
 icon. Existing launcher preferences take precedence.
 
 * Tap or left-click an icon. A short delay lets the simulated gaze settle
-  before the pinch. Drag a list or use the mouse wheel over it.
+  before the pinch. Drag a list or use the mouse wheel over it. Android
+  keeps its cursor so you can also click the controls beside the guest.
 * The four buttons at the side open Home, toggle reading zoom, rotate
   the Android display and toggle a compact keyboard. Two fingers zoom or pan
   the viewport. The guest stays at 1920 × 1080. Reading zoom is 1.5× in
@@ -81,9 +82,11 @@ including its own `ikernel.log` and `gpu-host.log`.
   A short FIFO paces initial and burst input. Queued keys expire with
   the current connection or focus. No Android text field,
   clipboard access or input method permission is needed.
-* The boot overlay follows first-frame and guest process milestones. A
-  delayed Home request can wake the launcher once per cold boot if Chrome
-  is up but the launcher has yet to start.
+* The boot overlay waits for a frame from this boot, either on the GPU
+  layer or copied over the panel link, and for the launcher to start.
+  If the launcher marker is missing, the overlay fades 30 seconds after
+  the first frame. A delayed Home request can wake the launcher once per
+  cold boot if Chrome is up but the launcher has yet to start.
 
 This is a fixed-view experiment. There is no stereoscopic passthrough,
 head or hand tracking, or guest audio driver in this mode. The tile adapter

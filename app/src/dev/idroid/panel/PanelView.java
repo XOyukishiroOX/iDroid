@@ -1761,11 +1761,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return now - lastFrameAt >= QUIET_MS || now - firstFrameAt >= MOVING_MS;
     }
 
+    /** Vulkan can present through the layer or copy into the panel bitmap. Holds lock. */
+    private boolean visionHasFrame() {
+        return DisplayLink.frames() > layerFramesAtBoot || (frame != null && linkFrames > linkBaseline);
+    }
+
     /** iOS is there with its Home Screen (or should be by now). Holds lock. */
     private boolean up(long now) {
         // SurfBoard does not write the iOS HomeScreen marker. A socket or a
         // timeout alone says nothing about whether the compositor presented.
-        if (vision != null) return connected && visionSceneStarted && DisplayLink.frames() > layerFramesAtBoot;
+        if (vision != null) return connected && visionSceneStarted && visionHasFrame();
         // None of WindowServer, PineBoard or BreadBoard writes the iOS home-ready marker.
         // A companion can already have a live face when the phone reopens it.
         // Carousel does not publish SpringBoard's home-ready marker either.
@@ -2170,7 +2175,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         rim.reset();  // a finger held was the last connection's: its slot may be another's now
         waking = false;
         wakingPressed = false;
-        if (!watch && !mac) {
+        if (!watch && !mac && vision == null) {
             mice.connect(connection != 0);
             updateMouseCapture();
         }
@@ -2180,10 +2185,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // sometimes starts a session with no window open. Ask for Home once
     // after the chrome and compositor are running, never on a normal resume.
     private void checkVisionScene() {
+        boolean hasFrame;
         synchronized (lock) {
             if (!connected || failed || visionSceneStarted || link == null) return;
+            hasFrame = visionHasFrame();
         }
-        if (DisplayLink.frames() > layerFramesAtBoot) {
+        if (hasFrame) {
             long now = SystemClock.uptimeMillis();
             if (visionFirstFrame == 0) visionFirstFrame = now;
             java.io.File dir = new java.io.File(Kernel.home(getContext()), ".ikernel-shm");
@@ -3030,6 +3037,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     void mouseDevicesChanged() {
+        // Keep Android's cursor for visionEvent and the overlay. Publishing a
+        // mouse here would capture it and route relative reports to the guest.
+        if (vision != null) return;
         java.util.List<MouseState.Device> devices = Mouse.devices();
         if (penDevice != null) {  // the pen as a mouse while it is there (penAsMouse)
             if (android.view.InputDevice.getDevice(penDevice.id) == null) penDevice = null;
@@ -3064,7 +3074,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     @Override public boolean onCapturedPointerEvent(MotionEvent e) {
-        if (watch || mac) return false;
+        if (watch || mac || vision != null) return false;
         if (e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && link.gamepad.touch(e)) return true;
         return Mouse.motion(e) && mouseEvent(e, true);
     }

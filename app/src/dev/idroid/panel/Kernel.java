@@ -220,8 +220,10 @@ final class Kernel {
         }
         if (device.wifiBridge() || device == Device.VISION) {
             Keyboard.bootArguments(cmd);
-            MouseState.bootArguments(cmd, Mouse.devices());
-            if (device != Device.VISION) Gamepad.bootArguments(cmd);
+            if (device != Device.VISION) {
+                MouseState.bootArguments(cmd, Mouse.devices());
+                Gamepad.bootArguments(cmd);
+            }
         }
         // Read once so a change during startup takes effect on the next boot.
         File root = new File(home, "root");
