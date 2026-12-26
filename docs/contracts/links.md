@@ -52,6 +52,10 @@ headers are the normative text; this table is the index. All integers are little
   A client that falls behind loses whole frames or whole audio cycles, never part of one.
 - **L8. Several clients** may hold the panel link at once. A touch belongs to the
   connection that began it until the finger lifts or the connection ends.
+  The 20-byte `IDTC` record uses phases 0–3 for down, move, up and cancel.
+  A visionOS digitizer also accepts phase 4 for in-range hover. This positions
+  the simulated gaze without taking contact ownership. Hover is ignored during
+  contact and on other systems. The coordinates and packet size stay the same.
 
 ### What differs between links today
 
