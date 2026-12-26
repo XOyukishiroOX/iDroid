@@ -2577,7 +2577,7 @@ struct FrontBuffer {
 };
 FrontBuffer g_front;
 // With separate HID and display processes the front's mapping is private to
-// the compositor. Publish just the IOSurface ID of a frame the panel must copy.
+// the compositor. The panel can map its own view for fallback and screenshots.
 std::atomic<uint32_t>* g_shared_front = nullptr;
 // The surface a thread of the link reads: held for the read, so its pages stay.
 thread_local uint32_t t_front_read = 0;
@@ -3027,6 +3027,9 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
       if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap_id, e);
   }
   if (!valid) return false;
+  // Both presentation paths have a readable front. Publish it while the new
+  // surface is pinned, before releasing the old one. IDNP is per client.
+  if (g_shared_front) g_shared_front->store(surface_id);
   bool notify_missed = false;
   if (changed) {
     uint32_t old;
@@ -3050,7 +3053,6 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   // shown only where the host's display lets go of the GPU picture it showed before.
   if (!swap && g_front_on_host.load()) gpu::present_surface(0);
   g_front_on_host.store(on_host);
-  if (g_shared_front) g_shared_front->store(on_host ? 0 : surface_id);
   if (!on_host) hostlink::changed();
   // The host's screen tells of its swaps itself (carry_frame_info); of any other nothing does,
   // nor of those an older host shows.

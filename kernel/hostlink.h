@@ -317,7 +317,8 @@ struct ScanPacer {
 };
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());
 // Before fork, when the compositor and input service run in different processes.
-// The input service owns the socket. The compositor wakes it for copied frames.
+// The input service owns the socket. The compositor forwards changes for
+// copied frames and settled screenshots, preserving per-client IDNP choices.
 void share_scanout(bool (*lock)(Picture*), void (*unlock)());
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.

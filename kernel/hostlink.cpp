@@ -143,7 +143,8 @@ bool g_split_scanout = false;
 struct SharedPanel {
   std::atomic<uint32_t> us[kSensors + 1];
   std::atomic<uint32_t> set_mask{0};
-  std::atomic<uint32_t> pictures{0};
+  enum : uint32_t { kCopied = 1, kHostShown = 2 };
+  std::atomic<uint32_t> pending{0};
   std::atomic<uint32_t> gen{0};
 
   void notify() {
@@ -159,14 +160,15 @@ uint32_t desired_sensor_us(int s) {
 }
 
 void* panel_watch_main(void*) {
-  uint32_t pictures = 0;
   for (;;) {
     uint32_t seen = g_shared_panel->gen.load(std::memory_order_acquire);
     pthread_mutex_lock(&g_lock);
-    uint32_t current = g_shared_panel->pictures.load(std::memory_order_acquire);
-    if (pictures != current) {
+    // Only a batch made entirely of host-presented frames may be skipped
+    // by clients that opted out with IDNP. A copied frame must wake both.
+    uint32_t pictures = g_shared_panel->pending.exchange(0, std::memory_order_acquire);
+    if (pictures) {
       ++g_changes;
-      pictures = current;
+      if (pictures == SharedPanel::kHostShown) ++g_host_changes;
     }
     pthread_cond_broadcast(&g_cond);
     pthread_mutex_unlock(&g_lock);
@@ -838,17 +840,25 @@ void* listen_main(void*) {
   if (ls_unix >= 0) logf("ikernel: panel link on %s", g_panel_socket);
   const int ls_tcp = g_port > 0 ? listen_tcp(g_port, 4, "panel") : -1;
   if (ls_unix < 0 && ls_tcp < 0) return nullptr;
-  if (g_shared_panel) {
-    pthread_t watcher;
-    if (create_host_thread(&watcher, nullptr, panel_watch_main, nullptr) == 0)
-      pthread_detach(watcher);
-  }
+  bool watching_panel = !g_shared_panel;
+  uint64_t retry_panel_at = 0;
   while (true) {
-    // Watcher startup is independent of g_started: a failed create must retry even
-    // after the listener is up, or IDPW never carries a live brightness.
+    // The listener alone starts the panel watcher. Retry even without
+    // another connection, but don't spin on a stream of incoming clients.
+    if (!watching_panel && now_ms() >= retry_panel_at) {
+      pthread_t watcher;
+      int err = create_host_thread(&watcher, nullptr, panel_watch_main, nullptr);
+      if (err == 0) {
+        pthread_detach(watcher);
+        watching_panel = true;
+      } else {
+        retry_panel_at = now_ms() + 1000;
+        logf("ikernel: panel link: cannot start watcher: errno %d", err);
+      }
+    }
     ensure_brightness_watch();
     pollfd fds[2] = {{ls_unix, POLLIN, 0}, {ls_tcp, POLLIN, 0}};
-    const int timeout = g_brightness_watch_started.load(std::memory_order_acquire) ? -1 : 1000;
+    const int timeout = watching_panel && g_brightness_watch_started.load(std::memory_order_acquire) ? -1 : 1000;
     if (poll(fds, 2, timeout) < 0) {
       if (errno == EINTR) continue;
       break;
@@ -2241,10 +2251,9 @@ void share_scanout(bool (*lock)(Picture*), void (*unlock)()) {
 void changed(bool shown_by_host) {
   if (!served()) return;
   if (g_split_scanout && !g_sink.load()) {
-    if (!shown_by_host) {
-      g_shared_panel->pictures.fetch_add(1, std::memory_order_release);
-      g_shared_panel->notify();
-    }
+    g_shared_panel->pending.fetch_or(shown_by_host ? SharedPanel::kHostShown : SharedPanel::kCopied,
+                                     std::memory_order_release);
+    g_shared_panel->notify();
     return;
   }
   start();

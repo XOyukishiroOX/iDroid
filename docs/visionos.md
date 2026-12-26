@@ -72,9 +72,10 @@ including its own `ikernel.log` and `gpu-host.log`.
 * The graphics client uses an arm64e extension built from
   `gpu/bundle/compat/vision-tiles.c`. The mono path shares textures across
   guest processes, limits concurrent shader compilation and uses the display
-  relay. If the presenter is unavailable, `wakeboardd` publishes the
-  IOSurface ID of each completed frame in shared memory. The panel listener
-  in `backboardd` maps it locally for the existing copied-frame path.
+  relay. `wakeboardd` publishes the current IOSurface ID in shared memory.
+  The panel listener in `backboardd` maps it locally for copied frames
+  and for screenshot clients even when Vulkan presents directly. The
+  Android panel opts out of those direct-display copies with `IDNP`.
 * Android translates the visible viewport to normalized display coordinates.
   The IDTC hover phase changes the aim with no contact. A tap then drives
   the guest's simulated pinch. A small horizontal correction in the lower
@@ -90,6 +91,8 @@ including its own `ikernel.log` and `gpu-host.log`.
   clipboard access or input method permission is needed.
 * The boot overlay waits for a frame from this boot, either on the GPU
   layer or copied over the panel link, and for the launcher to start.
+  On resume the first Vulkan frame redraws the panel even if the layout
+  was already complete at the same size.
   If the launcher marker is missing, the overlay fades 30 seconds after
   the first frame. A delayed Home request can wake the launcher once per
   cold boot if Chrome is up but the launcher has yet to start.

@@ -26,6 +26,7 @@ def kernel_program(iokit):
     return (KERNEL_SETUP + function(GPU, 'gpulink::SwapResult swap_surface(') + KERNEL_END
             + function(iokit, 'bool front_lock(hostlink::Picture* out)')
             + function(iokit, 'void front_unlock()')
+            + function(iokit, 'void retire_front()')
             + function(iokit, 'bool shared_front_lock(hostlink::Picture* out)')
             + function(iokit, 'bool present(uint32_t swap_id, uint32_t surface_id,')
             + KERNEL_TESTS)
@@ -153,6 +154,21 @@ int main(){
  assert(iosurface::holds[9]==1);
  retire_while_mapping=true;
  assert(!shared_front_lock(&picture) && !t_front_read && iosurface::holds[9]==1);
+ retire_while_mapping=false;
+ // A screenshot reader attaches after the GPU has already shown the frame.
+ // Its first read must work without the compositor sending a fallback frame.
+ for(auto result:{Result::Held,Result::Copied,Result::Released}){
+  Swap swap;
+  answer_status=0;answer_value=static_cast<uint64_t>(result);
+  const auto before=scans;
+  present(17,7,&swap,true,123456);
+  assert(g_front_on_host && scans==before && "direct display must not request an ordinary copy");
+  assert(shared_front_lock(&picture) && picture.surface==7 && "host-presented screenshot missing");
+  retire_front();
+  assert(iosurface::holds[7]==1 && "screenshot reader keeps its own mapping");
+  front_unlock();
+  assert(!shared_front_lock(&picture) && iosurface::holds[7]==0);
+ }
 }
 """
 HOST_SETUP = r"""
