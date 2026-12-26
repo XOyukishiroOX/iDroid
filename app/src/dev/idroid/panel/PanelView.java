@@ -1696,7 +1696,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             hadFrame = frame != null;
             frame = null;
         }
-        if (hadFrame) draw();
+        // A resumed visionOS panel may already have finished layout with
+        // alpha zero. A same-size first frame won't trigger a new layout,
+        // and a completed boot has no splash animation left to redraw it.
+        if (hadFrame || vision != null) draw();
         // A Mac's or a TV's first frame says that its system is up (up()), and may come once
         // the animation is still: fade it now, not at readyAtLatest.
         keepMoving();
