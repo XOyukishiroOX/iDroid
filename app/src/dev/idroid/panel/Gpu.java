@@ -96,16 +96,10 @@ final class Gpu {
         }
     }
 
-    private static boolean prefersTurnipSoc(Device device) {
-        return android.os.Build.VERSION.SDK_INT >= 31
-                && prefersTurnipSoc(device, android.os.Build.SOC_MODEL);
-    }
-
-    static boolean prefersTurnipSoc(Device device, String soc) {
-        // SM7635 passes the system driver probe but stalls in the first
-        // layered visionOS frame. Keep other guests and manual choices intact.
-        return "SM6475".equalsIgnoreCase(soc)
-                || (device == Device.VISION && "SM7635".equalsIgnoreCase(soc));
+    private static boolean prefersTurnipSoc() {
+        if (android.os.Build.VERSION.SDK_INT < 31) return false;
+        String soc = android.os.Build.SOC_MODEL;
+        return "SM6475".equalsIgnoreCase(soc);
     }
 
     /**
@@ -577,7 +571,7 @@ final class Gpu {
         if (includePanvk(hasDriver(c, Driver.PANVK), hasMaliKbase(), pref))
             available.add(Driver.PANVK);
         boolean preferTurnip = available.contains(Driver.TURNIP)
-                && preferTurnip(home, saved, currentStamp, policy.device, prefersTurnipSoc(policy.device));
+                && preferTurnip(home, saved, currentStamp, policy.device, prefersTurnipSoc());
         return orderDrivers(available, pref, preferTurnip, saved, currentStamp);
     }
 
@@ -622,7 +616,7 @@ final class Gpu {
     }
 
     static boolean preferTurnip(File home, String stamp, Device device) {
-        return preferTurnip(home, stamp, device, prefersTurnipSoc(device));
+        return preferTurnip(home, stamp, device, prefersTurnipSoc());
     }
 
     static boolean preferTurnip(File home, String stamp, Device device, boolean preferSoc) {

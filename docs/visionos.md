@@ -11,6 +11,12 @@ the default. Each system has its own apps and data.
 * This targets the first Apple Vision Pro, **RealityDevice14,1 (N301AP,
   T8112), visionOS 27.2.1 (24N124)**. Use hardware rendering. The guest
   needs the Vulkan driver to draw the entire scene.
+* On the Nothing Phone (3a) Pro tested here (Android 16, SM7635, Adreno
+  810), the system driver passed the probe but stalled on the first
+  layered frame. To reproduce the working configuration, open iDroid
+  **Settings → Display and graphics → GPU Driver**, select **Turnip**
+  with **Safe (No UBWC)** and restart the guest. The driver preference
+  also applies to other guests. Auto uses iDroid's usual driver order.
 * Allow **45 GB free** for the download and installation. iDroid downloads
   about 12.3 GB from Apple's servers. With a matching restore image already
   on the phone, allow 32.7 GB free in addition to the IPSW.
@@ -66,9 +72,7 @@ including its own `ikernel.log` and `gpu-host.log`.
 * The graphics client uses an arm64e extension built from
   `gpu/bundle/compat/vision-tiles.c`. The mono path shares textures across
   guest processes, limits concurrent shader compilation and uses the display
-  relay. On the SM7635 test phone the system driver passed probing but
-  stalled on the first layered frame. Automatic selection prefers Turnip for
-  this guest on that SoC. Full hardware rendering is required.
+  relay.
 * Android translates the visible viewport to normalized display coordinates.
   The IDTC hover phase changes the aim with no contact. A tap then drives
   the guest's simulated pinch. A small horizontal correction in the lower

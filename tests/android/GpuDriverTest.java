@@ -541,11 +541,6 @@ public class GpuDriverTest {
             checkAdapterCompositor(home, log);
             checkHostIsolation(log);
             checkDriverModeStamp(home, driver, log);
-            if (!Gpu.prefersTurnipSoc(Device.VISION, "SM7635")
-                    || Gpu.prefersTurnipSoc(Device.PHONE, "SM7635")
-                    || Gpu.prefersTurnipSoc(Device.VISION, "SM8650")
-                    || !Gpu.prefersTurnipSoc(Device.PHONE, "sm6475"))
-                throw new AssertionError("guest-specific Turnip preference");
             String socket = Gpu.newSocket(false);
             List<String> expected = new java.util.ArrayList<>(Arrays.asList(
                     "--gpu", socket, "--gpu-only", "MercuryPosterExtension",
