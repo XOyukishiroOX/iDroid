@@ -72,7 +72,9 @@ including its own `ikernel.log` and `gpu-host.log`.
 * The graphics client uses an arm64e extension built from
   `gpu/bundle/compat/vision-tiles.c`. The mono path shares textures across
   guest processes, limits concurrent shader compilation and uses the display
-  relay.
+  relay. If the presenter is unavailable, `wakeboardd` publishes the
+  IOSurface ID of each completed frame in shared memory. The panel listener
+  in `backboardd` maps it locally for the existing copied-frame path.
 * Android translates the visible viewport to normalized display coordinates.
   The IDTC hover phase changes the aim with no contact. A tap then drives
   the guest's simulated pinch. A small horizontal correction in the lower

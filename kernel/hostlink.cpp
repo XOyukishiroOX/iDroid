@@ -137,30 +137,40 @@ BrightnessShared* g_brightness_shm = nullptr;
 std::atomic<bool> g_brightness_watch_started{false};
 uint32_t g_sensor_us[kSensors + 1] = {};  // fallback when init() was not called (unit tests)
 uint32_t g_sensor_set_mask = 0;
-struct SharedSensorRates {
+// The input process already watches sensor rates from other processes. The
+// same wakeup carries scanout changes if a separate compositor owns the panel.
+bool g_split_scanout = false;
+struct SharedPanel {
   std::atomic<uint32_t> us[kSensors + 1];
   std::atomic<uint32_t> set_mask{0};
+  std::atomic<uint32_t> pictures{0};
   std::atomic<uint32_t> gen{0};
+
+  void notify() {
+    gen.fetch_add(1, std::memory_order_release);
+    shm::futex_wake_all(&gen);
+  }
 };
-SharedSensorRates* g_shared_sensors = nullptr;
+SharedPanel* g_shared_panel = nullptr;
 
 uint32_t desired_sensor_us(int s) {
-  if (g_shared_sensors) return g_shared_sensors->us[s].load(std::memory_order_acquire);
+  if (g_shared_panel) return g_shared_panel->us[s].load(std::memory_order_acquire);
   return g_sensor_us[s];
 }
 
-void* sensor_watch_main(void*) {
-  if (!g_shared_sensors) return nullptr;
-  uint32_t seen = g_shared_sensors->gen.load(std::memory_order_acquire);
-  pthread_mutex_lock(&g_lock);
-  pthread_cond_broadcast(&g_cond);
-  pthread_mutex_unlock(&g_lock);
+void* panel_watch_main(void*) {
+  uint32_t pictures = 0;
   for (;;) {
-    shm::wait(&g_shared_sensors->gen, seen, -1);
-    seen = g_shared_sensors->gen.load(std::memory_order_acquire);
+    uint32_t seen = g_shared_panel->gen.load(std::memory_order_acquire);
     pthread_mutex_lock(&g_lock);
+    uint32_t current = g_shared_panel->pictures.load(std::memory_order_acquire);
+    if (pictures != current) {
+      ++g_changes;
+      pictures = current;
+    }
     pthread_cond_broadcast(&g_cond);
     pthread_mutex_unlock(&g_lock);
+    shm::wait(&g_shared_panel->gen, seen, -1);
   }
   return nullptr;
 }
@@ -828,9 +838,9 @@ void* listen_main(void*) {
   if (ls_unix >= 0) logf("ikernel: panel link on %s", g_panel_socket);
   const int ls_tcp = g_port > 0 ? listen_tcp(g_port, 4, "panel") : -1;
   if (ls_unix < 0 && ls_tcp < 0) return nullptr;
-  if (g_shared_sensors) {
+  if (g_shared_panel) {
     pthread_t watcher;
-    if (create_host_thread(&watcher, nullptr, sensor_watch_main, nullptr) == 0)
+    if (create_host_thread(&watcher, nullptr, panel_watch_main, nullptr) == 0)
       pthread_detach(watcher);
   }
   while (true) {
@@ -1677,6 +1687,7 @@ int volume_open(bool cloexec) {
 }
 
 void start() {
+  if (g_split_scanout && !g_sink.load()) return;
   if (!served() || g_started.exchange(true)) return;
   // changed() 每帧都可能调用。仅获得启动权的线程读写重试时间，避免失败时逐帧创建线程和刷日志。
   static uint64_t retry_at = 0;
@@ -2178,20 +2189,17 @@ void player_light(unsigned slot, uint32_t mask, uint32_t value) {
 }
 
 void init() {
-  if (!g_shared_sensors) {
-    g_shared_sensors = new (shm::alloc(sizeof(SharedSensorRates))) SharedSensorRates();
-  }
+  if (!g_shared_panel) g_shared_panel = new (shm::alloc(sizeof(SharedPanel))) SharedPanel();
 }
 
 void sensor_interval(Sensor sensor, uint32_t us) {
   if (sensor < 1 || sensor > kSensors) return;
   const uint32_t bit = 1u << sensor;
-  if (g_shared_sensors) {
-    uint32_t prev = g_shared_sensors->us[sensor].exchange(us, std::memory_order_acq_rel);
-    g_shared_sensors->set_mask.fetch_or(bit, std::memory_order_release);
+  if (g_shared_panel) {
+    uint32_t prev = g_shared_panel->us[sensor].exchange(us, std::memory_order_acq_rel);
+    g_shared_panel->set_mask.fetch_or(bit, std::memory_order_release);
     if (prev != us) {
-      g_shared_sensors->gen.fetch_add(1, std::memory_order_release);
-      shm::futex_wake_all(&g_shared_sensors->gen);
+      g_shared_panel->notify();
       pthread_mutex_lock(&g_lock);
       pthread_cond_broadcast(&g_cond);
       pthread_mutex_unlock(&g_lock);
@@ -2208,9 +2216,9 @@ void sensor_interval(Sensor sensor, uint32_t us) {
 bool sensor_interval_of(Sensor sensor, uint32_t* out_us) {
   if (sensor < 1 || sensor > kSensors) return false;
   const uint32_t bit = 1u << sensor;
-  if (g_shared_sensors) {
-    if (!(g_shared_sensors->set_mask.load(std::memory_order_acquire) & bit)) return false;
-    if (out_us) *out_us = g_shared_sensors->us[sensor].load(std::memory_order_acquire);
+  if (g_shared_panel) {
+    if (!(g_shared_panel->set_mask.load(std::memory_order_acquire) & bit)) return false;
+    if (out_us) *out_us = g_shared_panel->us[sensor].load(std::memory_order_acquire);
     return true;
   }
   pthread_mutex_lock(&g_lock);
@@ -2225,8 +2233,20 @@ void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
   g_scanout_unlock.store(unlock);
 }
 
+void share_scanout(bool (*lock)(Picture*), void (*unlock)()) {
+  g_split_scanout = true;
+  set_scanout(lock, unlock);
+}
+
 void changed(bool shown_by_host) {
   if (!served()) return;
+  if (g_split_scanout && !g_sink.load()) {
+    if (!shown_by_host) {
+      g_shared_panel->pictures.fetch_add(1, std::memory_order_release);
+      g_shared_panel->notify();
+    }
+    return;
+  }
   start();
   pthread_mutex_lock(&g_lock);
   ++g_changes;

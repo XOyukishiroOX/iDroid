@@ -282,6 +282,7 @@ void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
   g_front_lock = lock;
   g_front_unlock = unlock;
 }
+void share_scanout(bool (*lock)(Picture*), void (*unlock)()) { set_scanout(lock, unlock); }
 static void (*g_changed_hook)() = nullptr;
 void changed(bool) {
   ++g_changed_calls;

@@ -17,7 +17,7 @@ headers are the normative text; this table is the index. All integers are little
 
 | Link | `ikernel` argument | Listens | Carries | Specified in |
 | --- | --- | --- | --- | --- |
-| Panel | `--panel-socket PATH`, `--panel-port N` | `ikernel` (the process that owns the framebuffer, `backboardd`) | out: frames, panel power and refresh rate, sensor rates, cursor, colour matrix, keyboard and controller feedback. in: touch, buttons, keyboard, mouse, stylus, controllers, sensor samples | `kernel/hostlink.h` |
+| Panel | `--panel-socket PATH`, `--panel-port N` | `ikernel` (usually the framebuffer owner, on visionOS the input service `backboardd`) | out: frames, panel power and refresh rate, sensor rates, cursor, colour matrix, keyboard and controller feedback. in: touch, buttons, keyboard, mouse, stylus, controllers, sensor samples | `kernel/hostlink.h` |
 | Audio | `--audio-socket PATH`, or the TCP port after the panel's | `ikernel` (the process that opens `/dev/idroid-audio`, `audiomxd`) | out: a 16-byte format record, then PCM while there is sound | `kernel/hostlink.h` |
 | Volume | a socket beside the root | `ikernel` | out: 8-byte volume records | `kernel/hostlink.h` |
 | Battery | `--battery-socket PATH` | `ikernel` (the first process) | in: battery readings (`IDBT`), location fixes (`IDLC`), SIM state (`IDCL`) | `kernel/hostlink.h`, `battery.h`, `sensors.h`, `cellular.h` |
