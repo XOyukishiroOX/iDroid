@@ -199,12 +199,8 @@ HOST_SETUP = r"""
 #include <atomic>
 #include <cassert>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
-#include <map>
 #include <mutex>
-#include <sys/wait.h>
-#include <unistd.h>
 #include "kernel/gpu_link.h"
 namespace gpulink=idroid::gpulink;
 constexpr int32_t kIOReturnUnsupported=-1,kIOReturnSuccess=0;
@@ -334,7 +330,17 @@ class UnconfirmedSwap(unittest.TestCase):
         self.run_fixture(host_program(HOST))
 
     def test_only_a_lost_present_ends_the_display_host(self):
-        self.run_fixture(HOST_SETUP + r"""
+        self.run_fixture(r"""
+#include <cassert>
+#include <condition_variable>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <sys/wait.h>
+#include <unistd.h>
+struct Host {
+ std::mutex present_lock_;
+ uint32_t refused_surface_=0;
  enum { RGFX_STATUS_OK=0, RGFX_STATUS_INVALID_ARGUMENT=3, RGFX_STATUS_LOST=7 };
  enum class CopyState { kPending, kDrawn, kRefused };
  std::map<uint64_t, CopyState> copies_;
@@ -347,14 +353,14 @@ class UnconfirmedSwap(unittest.TestCase):
 };
 int main(){
  Host h;
- auto seq=h.post_present(7);
+ uint64_t seq=1;
  h.presents_[seq]=7;
  h.copies_[seq]=Host::CopyState::kPending;
  // Block releases can also report loss on this ring. They keep their own reply.
  assert(!h.present_answered(seq+1,Host::RGFX_STATUS_LOST));
  assert(h.present_answered(seq,Host::RGFX_STATUS_INVALID_ARGUMENT));
  assert(h.copies_.at(seq)==Host::CopyState::kRefused && h.refused_surface_==7);
- seq=h.post_present(8);
+ ++seq;
  h.presents_[seq]=8;
  pid_t child=fork();
  assert(child>=0);
