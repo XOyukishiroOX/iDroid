@@ -16,7 +16,7 @@ Signed-off-by: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
  4 files changed, 19 insertions(+), 18 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index bf09c95c230a1d3b99117e64d8789661de164dfb..193750cdb36231d2495fe37ae5ff86fdafaed7ca 100644
+index 11dee8b81fab9015036cfc8fd14201a7c563975e..ba38b205896102f3af744da6bf6fdb713709b255 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -4228,7 +4228,7 @@ impl RenderCommandEncoder {
@@ -115,15 +115,15 @@ index 9c241105526d0d625bc89d71102e720ba9db3197..0eb88aa8fa72a2cf6d6cb91fe5796940
      }
  
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index d466c2389956ecc2382558ebcdcd2eabc04b1495..82cddbdeeaf96b94cf66a0a0faa0ca1638bcef80 100644
+index f3c5d0ac37a86cacc5f64f9959bfe6b723d33ff4..bbbeb9be2c642eacf033e3acf9351cd6ab41eea0 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -90,7 +90,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 669;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2750;
-+pub const RUNTIME_VERSION: u32 = 2751;
+-pub const RUNTIME_VERSION: u32 = 2753;
++pub const RUNTIME_VERSION: u32 = 2754;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
