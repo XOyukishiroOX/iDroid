@@ -49,7 +49,7 @@ public final class DownloadService extends Service {
         cleanupRequestedUntil = android.os.SystemClock.uptimeMillis() + 2000;
         try {
             if (c.startService(new Intent(c, DownloadService.class).setAction(CLEAN)
-                    .putExtra("model", device.model)) != null) return;
+                    .putExtra("model", device.key())) != null) return;
         } catch (RuntimeException e) {
             Log.w("iDroid", "Could not request unfinished install cleanup", e);
         }
@@ -182,7 +182,7 @@ public final class DownloadService extends Service {
     private int clearStaging(String model) {
         synchronized (Kernel.class) {
             Device device = Device.current(this);
-            if (!device.model.equals(model) || Kernel.hasFirmware(this)) return R.string.staging_changed;
+            if (!device.key().equals(model) || Kernel.hasFirmware(this)) return R.string.staging_changed;
             try {
                 FirmwareStaging.clear(device.home(this));
                 return R.string.staging_cleared;

@@ -27,6 +27,7 @@ final class MicLink {
     private static final String PCM = "mic-pcm.fifo";
     private static final String DEMAND = "mic-demand.fifo";
     private final MainActivity panel;
+    private final File home;  // the device's whose pipes this serves, whichever is chosen later
     private volatile Thread worker;
     private final Object gate = new Object();
     private FileDescriptor wakeWriter;  // guarded by gate
@@ -46,12 +47,15 @@ final class MicLink {
             return;
         }
         a.getSharedPreferences("panel", 0).edit().putBoolean(KEY, on).apply();
-        if (Device.current(a) == Device.PHONE) {
-            prepare(a, a.getFilesDir());
+        if (Device.current(a).iphone()) {
+            prepare(a, Device.current(a).home(a));
         }
     }
 
-    MicLink(MainActivity panel) { this.panel = panel; }
+    MicLink(MainActivity panel) {
+        this.panel = panel;
+        home = Device.current(panel).home(panel);
+    }
 
     // Create or remove the host FIFOs for both cold boot and live hot-plug/hot-unplug.
     static synchronized void prepare(Context c, File home) {
@@ -73,8 +77,8 @@ final class MicLink {
         if (!prepared(home)) removePipes(home);
     }
 
-    private static synchronized void removePipesIfDisabled(Context c) {
-        if (!enabled(c)) removePipes(c.getFilesDir());
+    private static synchronized void removePipesIfDisabled(Context c, File home) {
+        if (!enabled(c)) removePipes(home);
     }
 
     private static synchronized void removePipes(File home) {
@@ -104,20 +108,22 @@ final class MicLink {
     }
 
     static synchronized boolean available(Context c) {
-        if (Device.current(c) != Device.PHONE) return false;
+        Device device = Device.current(c);
+        if (!device.iphone()) return false;
+        File home = device.home(c);
         if (!enabled(c)) {
-            removePipes(c.getFilesDir());
+            removePipes(home);
             return false;
         }
-        if (!prepared(c.getFilesDir())) {
-            prepare(c, c.getFilesDir());
+        if (!prepared(home)) {
+            prepare(c, home);
         }
-        return prepared(c.getFilesDir());
+        return prepared(home);
     }
 
     void focus(boolean focused) {
         synchronized (gate) {
-            if (!focused || !enabled(panel) || Device.current(panel) != Device.PHONE) {
+            if (!focused || !enabled(panel) || !Device.current(panel).iphone()) {
                 Thread old = worker;
                 worker = null;
                 if (old != null) old.interrupt();
@@ -137,7 +143,7 @@ final class MicLink {
 
     private FileDescriptor pipe(String name) throws Exception {
         // 宿主侧不进入客体文件系统。保持读写端以便在音频服务重启时继续等待。
-        File file = new File(panel.getFilesDir(), name);
+        File file = new File(home, name);
         FileDescriptor fd = Os.open(file.getPath(), OsConstants.O_RDWR | OsConstants.O_CLOEXEC |
                 OsConstants.O_NOFOLLOW | OsConstants.O_NONBLOCK, 0);
         try {
@@ -310,7 +316,7 @@ final class MicLink {
             close(demand);
             if (echo != null) echo.release();
             if (recorder != null) recorder.release();
-            removePipesIfDisabled(panel);
+            removePipesIfDisabled(panel, home);
         }
     }
 }

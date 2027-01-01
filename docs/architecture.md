@@ -190,6 +190,22 @@ The watch's panel is drawn a whole number of times its
 own pixels inside a case (`WatchCase`), whose Digital Crown turns under a finger: the panel
 link's `IDCR` message, which ikernel hands on as a scroll event.
 
+### An older iOS: 18.6.2
+
+`fwprep install -version 18.6.2` makes a root out of iOS 18.6.2 (22G100) for the same
+iPhone. It skips activation by the fuse state in the device tree, as 27.2.1 does; its
+MobileGestalt finds that state through `IORegistryEntryPropertyKeys`. The root's identity
+file gives `ikernel` the version, and `identity::older()` selects what differs:
+`kern.grade_cputype`, and HID reports with one header and 16.16 numbers (`hid_report_ios18`
+in `kernel/iokit.cpp`). Of the shared cache's code patches, only the two for a boot without
+a GPU are ported.
+
+In the app it is a `Device` of its own, `PHONE_18` (`files/phone18/`), beside the iPhone with
+27.2.1 and its data. Both have the same model, so `files/device` and kept settings name it by
+`Device.key()`. `Device.iphone()` takes both; `Device.latest()` leaves it out where iDroid works
+inside 27's own programs: Bluetooth, CarPlay, the watch's link, AirDrop, packages and tweaks,
+the Dynamic Island, and screen sizes other than the iPhone 14's.
+
 ### A third device: iPad (experimental)
 
 `fwprep install -device iPad14,1` makes a root out of iPadOS 27.2.1 (24B156) for an iPad mini

@@ -47,6 +47,7 @@ Apple's other systems are built on the same kernel, so iDroid runs them too: see
 | System | Device | Status | Download | Free storage |
 | --- | --- | --- | --- | --- |
 | **iOS 27.2.1** | iPhone 14 | Default, the most complete | 11 GB | 50 GB |
+| **iOS 18.6.2** | iPhone 14 | Supported, without some features (below) | 9 GB | 39 GB |
 | **iPadOS 27.2.1** | iPad mini (6th generation) | Supported | 10.5 GB | 50 GB |
 | **macOS 27.2.1** | MacBook Air (M1) | Experimental | 14 GB | 65 GB |
 | **watchOS 27.2** | Apple Watch Series 9 | Experimental | 5 GB | 24 GB |
@@ -58,6 +59,10 @@ Choose one on the welcome screen, and add others later in **Settings → Device*
 downloads and prepares each of them on the phone. They are installed side by side, each with
 its own apps and data, and one runs at a time. In the experimental ones, some system services
 and apps do not work yet.
+
+iOS 18.6.2 is a second iPhone beside the first. Bluetooth, CarPlay, the Apple Watch link,
+AirDrop to Quick Share, packages and tweaks, the Dynamic Island and other screen sizes than the
+iPhone 14's are made for iOS 27.2.1 and not offered there.
 
 ## What it can do
 
